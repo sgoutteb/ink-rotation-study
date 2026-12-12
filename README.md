@@ -16,11 +16,14 @@ original orientation. Middle: the same surface rotated by −22° (fibres on the
 prediction rotated back so it is pixel-aligned with the left image. Right: difference (red = more ink).
 Top row: middle CT layer of the same area.*
 
-**Interactive before/after sliders** (open locally, or through GitHub Pages from `docs/`):
-[Argus‑v3 text](docs/slider_argus_v3_text/index.html) ·
-[Argus‑v3 whole surface](docs/slider_argus_v3_whole/index.html) ·
-[Reader‑v3 text](docs/slider_reader_v3_text/index.html) ·
-[Reader‑v3 whole surface](docs/slider_reader_v3_whole/index.html)
+> [!TIP]
+> ### 👉 Interactive before/after sliders: **[sgoutteb.github.io/ink-rotation-study](https://sgoutteb.github.io/ink-rotation-study/)** 👈
+> [Argus‑v3 text](https://sgoutteb.github.io/ink-rotation-study/slider_argus_v3_text/) ·
+> [Argus‑v3 whole surface](https://sgoutteb.github.io/ink-rotation-study/slider_argus_v3_whole/) ·
+> [Reader‑v3 text](https://sgoutteb.github.io/ink-rotation-study/slider_reader_v3_text/) ·
+> [Reader‑v3 whole surface](https://sgoutteb.github.io/ink-rotation-study/slider_reader_v3_whole/)
+>
+> Drag the yellow bar to compare the original orientation with the fibre-aligned one.
 
 ![before / after, text area](docs/before_after_text.png)
 
@@ -241,7 +244,7 @@ family closest to the horizontal.
 | `scripts/run_study.sh` | render + all angles + analysis for one model |
 | `scripts/rebuild_figures.sh` | rebuilds every README figure from existing outputs |
 | `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`) |
-| `docs/` | figures and before/after slider pages (`docs/index.html` for GitHub Pages) |
+| `docs/` | figures and before/after slider pages, served by GitHub Pages at <https://sgoutteb.github.io/ink-rotation-study/> (they also work offline: open `docs/index.html`) |
 
 ## Related
 
