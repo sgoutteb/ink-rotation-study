@@ -1,0 +1,6 @@
+{
+ "fibre_family_1_deg": -67.0,
+ "fibre_family_2_deg": 21.0,
+ "convention": "image axes, 0 = horizontal (x), positive = clockwise on screen (y down)",
+ "mean_coherence": 0.3457980453968048
+}

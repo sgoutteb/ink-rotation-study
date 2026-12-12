@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus-v3 - original orientation vs fibres aligned (-22 deg) - text area</title>
+<style>
+ body{margin:0;background:#111;color:#eee;font:15px/1.4 system-ui,sans-serif}
+ header{padding:12px 16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+ h1{font-size:17px;margin:0 12px 0 0}
+ .wrap{position:relative;max-width:min(96vw,1700px);margin:0 auto 16px;user-select:none;touch-action:none;cursor:ew-resize}
+ .wrap img{display:block;width:100%;height:auto;pointer-events:none}
+ .after{position:absolute;inset:0;clip-path:inset(0 0 0 50%)}
+ .bar{position:absolute;top:0;bottom:0;left:50%;width:3px;margin-left:-1px;background:#ffd84a;box-shadow:0 0 6px #000}
+ .knob{position:absolute;top:50%;left:50%;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;background:#ffd84a;color:#111;
+       display:flex;align-items:center;justify-content:center;font-weight:700;box-shadow:0 0 8px #000}
+ .lab{position:absolute;top:8px;padding:3px 8px;background:rgba(0,0,0,.7);border-radius:4px;font-weight:600}
+ .lab.l{left:8px}.lab.r{right:8px}
+ label{display:flex;gap:6px;align-items:center}
+</style></head><body>
+<header><h1>Argus-v3 - original orientation vs fibres aligned (-22 deg) - text area</h1>
+ <label>position <input type="range" id="pos" min="0" max="100" value="50" step="0.1"></label>
+ <label><input type="checkbox" id="swap"> swap sides</label>
+ <span style="color:#aaa">drag on the image, or use the arrow keys</span></header>
+<div class="wrap" id="w">
+ <img src="before.jpg" alt="before" id="ib">
+ <img src="after.jpg" alt="after" class="after" id="ia">
+ <div class="bar" id="bar"></div><div class="knob" id="knob">&#x2194;</div>
+ <span class="lab l" id="ll">original (0 deg)</span><span class="lab r" id="lr">fibres aligned (-22 deg)</span>
+</div>
+<script>
+const w=document.getElementById('w'),ia=document.getElementById('ia'),ib=document.getElementById('ib'),bar=document.getElementById('bar'),
+ knob=document.getElementById('knob'),pos=document.getElementById('pos'),swap=document.getElementById('swap'),ll=document.getElementById('ll'),lr=document.getElementById('lr');
+function set(p){p=Math.max(0,Math.min(100,p));pos.value=p;ia.style.clipPath=`inset(0 0 0 ${p}%)`;bar.style.left=p+'%';knob.style.left=p+'%';}
+function fromEvent(e){const b=w.getBoundingClientRect();set((e.clientX-b.left)/b.width*100);}
+let drag=false;
+w.addEventListener('pointerdown',e=>{drag=true;w.setPointerCapture(e.pointerId);fromEvent(e);});
+w.addEventListener('pointermove',e=>{if(drag)fromEvent(e);});
+w.addEventListener('pointerup',()=>drag=false);
+pos.addEventListener('input',()=>set(parseFloat(pos.value)));
+document.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')set(parseFloat(pos.value)-2);if(e.key==='ArrowRight')set(parseFloat(pos.value)+2);});
+swap.addEventListener('change',()=>{const s=swap.checked;ib.src=s?'after.jpg':'before.jpg';ia.src=s?'before.jpg':'after.jpg';
+ ll.textContent=s?'fibres aligned (-22 deg)':'original (0 deg)';lr.textContent=s?'original (0 deg)':'fibres aligned (-22 deg)';});
+set(50);
+</script></body></html>

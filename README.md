@@ -1,0 +1,262 @@
+# Ink detection is not rotation invariant – align the papyrus fibres before inference
+
+A small study of how two Vesuvius Challenge ink-detection models, **Argus‑v3** and **Reader‑v3**, react when
+the surface is rotated in its own plane. It started from a simple doubt: does the model handle papyrus
+fibres that are not horizontal or vertical in the rendered image?
+
+**Short answer: no, not fully.** Both models read best when the fibres lie on the pixel axes and worst when
+the fibres are at 45° to them. On the tested segment, whose fibres are naturally tilted by 21°, **rotating
+the surface by −22° before inference (and rotating the prediction back) gives visibly sharper letters with
+both models**: +9 % text contrast with Argus‑v3, +20 % with Reader‑v3. This costs nothing but one rotation,
+and the inference pipeline itself does not change.
+
+![before / after, zoom](docs/before_after_zoom.png)
+*PHerc0846B, segment `seed_3170_3561_6594/auto_grown_20261118035738486`, forward. Left: inference in the
+original orientation. Middle: the same surface rotated by −22° (fibres on the pixel axes), then the
+prediction rotated back so it is pixel-aligned with the left image. Right: difference (red = more ink).
+Top row: middle CT layer of the same area.*
+
+**Interactive before/after sliders** (open locally, or through GitHub Pages from `docs/`):
+[Argus‑v3 text](docs/slider_argus_v3_text/index.html) ·
+[Argus‑v3 whole surface](docs/slider_argus_v3_whole/index.html) ·
+[Reader‑v3 text](docs/slider_reader_v3_text/index.html) ·
+[Reader‑v3 whole surface](docs/slider_reader_v3_whole/index.html)
+
+![before / after, text area](docs/before_after_text.png)
+
+---
+
+## Setup
+
+| | |
+|---|---|
+| Segment | PHerc0846B `seed_3170_3561_6594/auto_grown_20261118035738486` (tifxyz, 182 × 182 vertices) |
+| Volume | `s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/` |
+| Render | `vc_render_tifxyz` (VC3D), 28 layers, scale 1 → 3640 × 3640 px |
+| Models | Argus‑v3 (`argus-v3.pth`), Reader‑v3 (`reader-v3.pth`) |
+| Inference | `vesuvius.ink_detection.inference.infer` (villa), **forward**, central 17‑layer window (layers 5–21), overlap 0.5, Hann blending, no TTA |
+| Angles | −22, 0, 5, 10, 15, 20, 25, 30, 35, 40° (clockwise on screen), plus 90° and 180° |
+
+## Method
+
+The segment is rendered **once**. Each render layer is a 2D image in the surface (u, v) coordinates, at a
+given depth along the normal. Rotating the surface around its normal is the same as rotating (u, v), with
+depth unchanged. So, for each angle θ:
+
+1. **Rotate the render.** Every layer of the render is rotated by θ around the image centre, onto a larger
+   canvas so nothing is cropped (3640 px at 0°, up to 5129 px at 40°).
+   - The rotation is an affine resampling with bilinear interpolation (`scipy.ndimage.affine_transform`).
+     For each canvas pixel q, the source is p = M(−θ)·(q − c₁) + c₀.
+   - 90° and 180° use `np.rot90`, so they involve no interpolation at all.
+   - The depth axis and the 17‑layer window are untouched.
+2. **Write it in the same format.** The rotated render is written as an OME‑zarr with the same layout as
+   the `vc_render_tifxyz` output (levels 0–5; the low-resolution levels are max-pooled and are only used by
+   the inference to skip empty tiles).
+3. **Infer.** The model runs normally on it, loaded once for all angles.
+4. **Rotate the prediction back.** The prediction is resampled onto the original pixel grid by the inverse
+   transform (p → q = M(θ)·(p − c₀) + c₁), so all angles are pixel-aligned with the 0° prediction.
+5. **Compare.** Each prediction is compared with the 0° prediction over the valid surface, at least 64 px
+   from the edges. Measures: Pearson r, MAE, Dice of ink pixels (p ≥ 0.5), mean ink probability and
+   fraction of ink pixels.
+
+**Controls**
+
+- **Exact rotations (90°, 180°).** No interpolation, so they give the baseline variability of the model
+  itself, mostly because the 384 px inference tiles fall on different content.
+- **Interpolation floor.** The 0° prediction rotated by θ and back by −θ, without the model, keeps
+  Pearson = 0.9999 and MAE = 0.001. The resampling of the prediction does not create the differences
+  measured below.
+- **Geometry check.** The rotate/rotate-back round trip was checked on a synthetic image (max error 0.004
+  on a 0–1 scale, no shift), and the direction of rotation was checked with a single bright point.
+
+**Fibre orientation.** The structure tensor of the middle CT layer (gradient σ = 1.5 px, integration
+σ = 6 px, coherence-weighted histogram) gives the two fibre families of the papyrus.
+
+## Results
+
+### 1. The fibres of this segment are tilted
+
+![fibres](docs/fig_fibres.png)
+
+The two fibre families are at **21°** and **−67°** in the render (0 = horizontal, positive = clockwise),
+88° apart. Rotating the surface by θ moves them to 21° + θ and −67° + θ:
+
+- at **θ ≈ +24°** they are exactly at 45° to the pixel axes (worst case);
+- at **θ = −22°** they are at −1° and −89°, almost exactly horizontal and vertical (best case).
+
+### 2. Both models degrade when the fibres become diagonal
+
+![model comparison](docs/fig_model_comparison.png)
+*Dotted lines: exact 90° rotation (baseline variability). Green: fibres on the pixel axes. Red: fibres at 45°.*
+
+**Argus‑v3**
+
+| angle | Pearson | Dice p≥0.5 | mean prob. | ink pixels |
+|---:|---:|---:|---:|---:|
+| −22° *(fibres on axes)* | 0.916 | 0.826 | 0.353 | 24.2 % |
+| 0° | 1 | 1 | 0.362 | 24.2 % |
+| 5° | 0.969 | 0.889 | 0.383 | 26.6 % |
+| 10° | 0.943 | 0.849 | 0.402 | 28.8 % |
+| 15° | 0.914 | 0.807 | 0.427 | 32.4 % |
+| 20° | 0.891 | 0.773 | 0.442 | 35.0 % |
+| **25°** | **0.871** | **0.754** | **0.447** | **35.6 %** |
+| 30° | 0.877 | 0.769 | 0.433 | 33.1 % |
+| 35° | 0.899 | 0.805 | 0.406 | 28.6 % |
+| 40° | 0.904 | 0.804 | 0.382 | 25.7 % |
+| 90° *(exact)* | 0.939 | 0.846 | 0.358 | 23.8 % |
+| 180° *(exact)* | 0.943 | 0.855 | 0.369 | 25.4 % |
+
+**Reader‑v3**
+
+| angle | Pearson | Dice p≥0.5 | mean prob. | ink pixels |
+|---:|---:|---:|---:|---:|
+| −22° *(fibres on axes)* | 0.903 | 0.774 | 0.334 | 11.5 % |
+| 0° | 1 | 1 | 0.339 | 10.5 % |
+| 5° | 0.955 | 0.847 | 0.349 | 10.7 % |
+| 10° | 0.934 | 0.801 | 0.360 | 11.5 % |
+| 15° | 0.906 | 0.763 | 0.375 | 13.0 % |
+| 20° | 0.874 | 0.716 | 0.384 | 14.0 % |
+| 25° | 0.852 | 0.707 | **0.387** | 14.2 % |
+| **30°** | **0.848** | 0.722 | 0.378 | 12.0 % |
+| 35° | 0.858 | 0.715 | 0.360 | 9.8 % |
+| 40° | 0.869 | 0.731 | 0.347 | 9.3 % |
+| 90° *(exact)* | 0.908 | 0.765 | 0.335 | 9.5 % |
+| 180° *(exact)* | 0.910 | 0.763 | 0.341 | 11.0 % |
+
+**What the tables show**
+
+- **Not rotation invariant.** For oblique angles the change is much larger than the exact-rotation
+  baseline: Pearson drops to 0.87 for Argus‑v3 and 0.85 for Reader‑v3, against 0.94 / 0.91 at 90°.
+  - The worst angle is where the fibres are at 45° to the pixel axes: 25° for Argus‑v3, 30° for Reader‑v3.
+  - Agreement recovers as the fibres move back towards an axis.
+  - The Pearson curve of Argus‑v3 follows the distance of the fibres to the diagonal almost point by point
+    (right panel of the fibre figure).
+- **A directed change, not noise.** The models add a diffuse ink haze and the strokes become blurred. The
+  mean ink probability rises by +24 % (Argus‑v3) and +14 % (Reader‑v3), and the ink-pixel fraction rises
+  too. At 90° and 180° the ink level and the letters stay the same.
+- **Reader‑v3 is less stable overall.** Even an exact rotation changes its output more (0.91 vs 0.94).
+  Its worst angle is a little later (30°), so it may also be sensitive to the orientation of the letters
+  themselves.
+
+Per-model figures: [Argus‑v3 metrics](docs/argus_v3/fig_metrics.png) ·
+[Argus‑v3 text crops, all angles](docs/argus_v3/fig_crops_text.png) ·
+[Reader‑v3 metrics](docs/reader_v3/fig_metrics.png) ·
+[Reader‑v3 text crops, all angles](docs/reader_v3/fig_crops_text.png)
+
+### 3. Aligning the fibres improves the reading
+
+The most useful result is not the drop at 45°: it is that the **original** orientation (fibres at 21°) is
+not the best one. Rotating the surface by −22° puts the fibres on the pixel axes.
+
+| | Argus‑v3 0° | Argus‑v3 −22° | Reader‑v3 0° | Reader‑v3 −22° |
+|---|---:|---:|---:|---:|
+| text area: background (median) | 0.247 | **0.220** | 0.286 | **0.271** |
+| text area: strokes (95th percentile) | 0.894 | **0.922** | 0.663 | **0.722** |
+| text area: contrast p95 − p50 | 0.647 | **0.702 (+9 %)** | 0.376 | **0.451 (+20 %)** |
+| whole surface: contrast p95 − p50 | 0.620 | **0.667 (+8 %)** | 0.333 | **0.373 (+12 %)** |
+| whole surface: ink pixels | 24.2 % | 24.2 % | 10.5 % | 11.5 % |
+| Pearson vs 0° | 1 | 0.916 | 1 | 0.903 |
+
+- **Cleaner contrast.** The background is darker and the strokes are brighter, with about the same amount
+  of ink. This is the opposite of the haze seen at 45°.
+- **Visible on the letters.** The central Ϲ and Ο become closed and continuous, where they are fragmented
+  in the original orientation, and the upper line stands out better from the background.
+- **Biggest gain with Reader‑v3.** For Reader‑v3 the −22° prediction is the best-looking of all 12 angles.
+
+![Argus-v3 optimum](docs/argus_v3/fig_optimum.png)
+![Reader-v3 optimum](docs/reader_v3/fig_optimum.png)
+
+### Interpretation
+
+The models look sensitive to the orientation of the papyrus fibres relative to the pixel grid.
+
+- **Training augmentations.** This would fit models trained with 90° rotations and flips, which explains
+  the stability at 90° and 180°, but without arbitrary-angle rotations. The Argus‑v3 checkpoint config
+  contains `augmentation_preset: default` and `augmentation_rotation_axes: [0]`; I did not check which
+  angles the default preset actually uses.
+- **Training data.** Most training segments probably had fibres roughly aligned with the image axes.
+
+## Practical use
+
+The simplest improvement, without touching the model:
+
+1. measure the dominant fibre orientation of the render (`fibre_orientation.py`);
+2. rotate the render so the fibres lie on the pixel axes;
+3. run the usual inference;
+4. rotate the prediction back.
+
+A model change is also possible: fine-tune the same architecture with arbitrary-angle rotation
+augmentation, plus a consistency loss towards the fibre-aligned prediction. The checkpoint would then be a
+drop-in replacement. This needs a GPU and labelled data and was not done here.
+
+## Limitations
+
+- **Scope.** One segment, two models, forward direction only.
+- **No ground truth.** Every angle is compared with 0°, not with ground truth. "Better" at −22° is judged
+  from contrast and by eye, not against labels.
+- **Global orientation.** The fibre orientation is a global estimate from the middle CT layer; it can vary
+  locally.
+- **Input interpolation.** The input CT is resampled bilinearly once for non-multiple-of-90° angles, which
+  blurs it slightly (about half a pixel). It is unlikely to explain the results:
+  - the blur is similar at 5° and 40°, while the degradation has a clear minimum where the fibres are
+    diagonal;
+  - at −22° the same blur is present and the reading improves.
+
+  To remove this factor completely, re-render with `vc_render_tifxyz` from a rotated tifxyz.
+
+## Reproduce
+
+Requirements:
+
+- the `vesuvius` package and its environment from [ScrollPrize/villa](https://github.com/ScrollPrize/villa);
+- `vc_render_tifxyz` from VC3D (the Linux AppImage works under WSL2);
+- the checkpoints, e.g. Argus‑v3 from <https://huggingface.co/ruiconte/argus-v3>.
+
+A GPU is optional: on CPU, one inference of this 3640 × 3640 px segment takes about 8 min, so one model
+over 12 angles takes about 1 h 40.
+
+```bash
+export VC_RENDER="./VC3D-xxxx-linux-x86_64.AppImage vc_render_tifxyz"
+VOL=s3://vesuvius-challenge-open-data/PHerc0846B/volumes/20250804142305-9.362um-1.2m-113keV-masked.zarr/
+SEG=seed_3170_3561_6594/auto_grown_20261118035738486
+bash scripts/run_study.sh $SEG $VOL argus-v3.pth  Argus-v3  work work/argus_v3
+bash scripts/run_study.sh $SEG $VOL reader-v3.pth Reader-v3 work work/reader_v3   # reuses the render
+bash scripts/rebuild_figures.sh work/render_28.zarr work/argus_v3 work/reader_v3  # README figures
+```
+
+`ANGLES`, `OPT` (fibre-aligned angle) and `TEXT_CROP` can be set as environment variables. For another
+segment, run `fibre_orientation.py` first. The fibre-aligned angle is minus the orientation of the fibre
+family closest to the horizontal.
+
+## Repository content
+
+| file | role |
+|---|---|
+| `scripts/rotation_study.py` | rotates the render (all layers), writes the rotated OME‑zarr, runs the inference once per angle with the model loaded once (`infer`), rotates the predictions back and computes the metrics and figures (`analyse`) |
+| `scripts/fibre_orientation.py` | dominant fibre orientation of the CT (structure tensor) and text-area crops of every angle |
+| `scripts/optimum.py` | original vs fibre-aligned orientation (`fig_optimum.png`, `optimum.json`), PNG export of every prediction |
+| `scripts/compare_models.py` | overlays the curves of several models |
+| `scripts/make_before_after.py` | before/after figures and slider pages for several models |
+| `scripts/make_compare.py` | slider page template (from [depth-offset-editor](https://github.com/sgoutteb/depth-offset-editor)) |
+| `scripts/run_study.sh` | render + all angles + analysis for one model |
+| `scripts/rebuild_figures.sh` | rebuilds every README figure from existing outputs |
+| `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`) |
+| `docs/` | figures and before/after slider pages (`docs/index.html` for GitHub Pages) |
+
+## Related
+
+- [depth-offset-editor](https://github.com/sgoutteb/depth-offset-editor): per-cell depth correction of
+  tifxyz surfaces guided by ink detection, on the same segment.
+
+## Credits
+
+- Ink detection network and inference code: Vesuvius Challenge team,
+  [ScrollPrize/villa](https://github.com/ScrollPrize/villa).
+- Reader‑v3: domenicor046. Argus‑v3: ruiconte ([ink-swarm](https://github.com/ruiconte/ink-swarm)).
+- Surface tracing and rendering: VC3D (volume-cartographer).
+- Scan data: Vesuvius Challenge open data.
+
+## License
+
+Code: MIT (see `LICENSE`). Images are derived from Vesuvius Challenge open data; check the data terms
+before reusing them.

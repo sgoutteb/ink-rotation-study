@@ -1,0 +1,8 @@
+*.zarr/
+work/
+preds/
+back/
+tmp/
+__pycache__/
+*.pyc
+*.tif
