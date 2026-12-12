@@ -279,6 +279,23 @@ Options:
 
 On the PHerc0846B segment above it measures −23.1° (the hand-picked angle was −22°).
 
+**Possible integration into villa.** The wrapper could become an `--align-fibres` option of
+`vesuvius.ink_detection.inference.infer` itself, so any existing pipeline gets it with one flag and without
+an extra script:
+
+```bash
+python -m vesuvius.ink_detection.inference.infer RENDER.zarr argus-v3.pth out.tif --align-fibres
+```
+
+The four steps above would run inside `infer`:
+- measure the fibre orientation;
+- rotate the layers as they are read;
+- run the usual tiled inference;
+- rotate the blended prediction back before writing.
+
+This would also avoid writing the temporary rotated zarr. It is not implemented in villa yet;
+`fibre_aligned_infer.py` is the reference implementation.
+
 A model change is also possible: fine-tune the same architecture with arbitrary-angle rotation
 augmentation, plus a consistency loss towards the fibre-aligned prediction. The checkpoint would then be a
 drop-in replacement. This needs a GPU and labelled data and was not done here.
