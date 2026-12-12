@@ -10,6 +10,13 @@ the surface by −22° before inference (and rotating the prediction back) gives
 both models**: +9 % text contrast with Argus‑v3, +20 % with Reader‑v3. This costs nothing but one rotation,
 and the inference pipeline itself does not change.
 
+**Checked against the public ink labels** (PHerc0841, 3 segments, 7 regions, 14.7 M labelled pixels, not
+in the training data of either model): fibre alignment **never hurts** (pooled AUC 0.779 → 0.779 for
+Argus‑v3, 0.762 → 0.764 for Reader‑v3) and **lowers the background haze in all 14 region × model cases**,
+while fibres at 45° raise it in all 14. The AUC/AP/F1 gain against the labels is small, so the benefit is
+mainly a cleaner, more readable ink map. A drop-in tool, [`fibre_aligned_infer.py`](#practical-use-fibre_aligned_inferpy),
+does the whole thing in one command.
+
 ![before / after, zoom](docs/before_after_zoom.png)
 *PHerc0846B, segment `seed_3170_3561_6594/auto_grown_20261118035738486`, forward. Left: inference in the
 original orientation. Middle: the same surface rotated by −22° (fibres on the pixel axes), then the
@@ -169,6 +176,72 @@ not the best one. Rotating the surface by −22° puts the fibres on the pixel a
 ![Argus-v3 optimum](docs/argus_v3/fig_optimum.png)
 ![Reader-v3 optimum](docs/reader_v3/fig_optimum.png)
 
+### 4. Evaluation against the public ink labels
+
+PHerc0846B has no ink labels, so the gain above is measured with contrast and by eye. To check it against
+ground truth, the same comparison was run on the public ink-label dataset
+([`scrollprize/datasets`, `ink/`](https://huggingface.co/buckets/scrollprize/datasets/tree/main/ink)).
+
+**Data.**
+- **Segments.** The three PHerc0841 segments (`w00`, `auto_grown_20260220144552896`,
+  `auto_grown_20260220174252405`). They are at 4.681 µm, so a 2×2×2 binning gives exactly the 9.36 µm of
+  the models.
+- **Not seen in training.** The training configuration stored in both checkpoints lists its datasets
+  (PHerc0139, 1667, 0814, 0172, 0343P, 0500P2, Paris4, 0009b …); PHerc0841 is not among them.
+- **Evaluated pixels.** Labelled area = `supervision_mask_v2` AND `validation_mask_v2`, split into 7
+  regions, 14.7 M evaluated pixels at 9.36 µm (25 % ink).
+
+**Protocol.**
+- **Inference.** Same settings as above (central 17 layers, overlap 0.5, Hann). The layer direction is
+  chosen per segment from Argus‑v3 at 0°: reverse for all three.
+- **Fibre orientation.** Measured per region; the fibres are at 14–19°.
+- **Three orientations per region and model, all through `fibre_aligned_infer.py`:**
+  - *original*: plain inference;
+  - *aligned*: fibres on the pixel axes;
+  - *diagonal*: aligned + 45°, i.e. fibres at 45° (worst-case control).
+- **Metrics.** AUC, average precision (AP), best F1 and F1 at p ≥ 0.5, plus the mean probability on ink and
+  background pixels.
+
+**Pooled results (7 regions)**
+
+| model | orientation | AUC | AP | best F1 | mean p ink | mean p background |
+|---|---|---:|---:|---:|---:|---:|
+| Argus‑v3 | original | 0.779 | 0.594 | 0.563 | 0.619 | 0.329 |
+| Argus‑v3 | **aligned** | 0.779 | 0.589 | 0.561 | 0.598 | **0.308** |
+| Argus‑v3 | diagonal | 0.770 | 0.586 | 0.556 | 0.654 | 0.395 |
+| Reader‑v3 | original | 0.762 | 0.589 | 0.560 | 0.498 | 0.323 |
+| Reader‑v3 | **aligned** | **0.764** | **0.591** | **0.567** | 0.490 | **0.312** |
+| Reader‑v3 | diagonal | 0.767 | 0.593 | 0.558 | 0.520 | 0.360 |
+
+![label evaluation](docs/label_eval/fig_label_eval.png)
+*Change against the original orientation, per region and pooled. Green: fibres aligned. Red: fibres at 45°.*
+
+![label example](docs/label_eval/fig_label_example.png)
+*One region (`auto_grown_20260220174252405_r1`): CT, label and the three orientations for both models.*
+
+**What it shows**
+
+- **Alignment never hurts.** Pooled AUC is unchanged for Argus‑v3 (0.7789 vs 0.7788) and slightly higher
+  for Reader‑v3 (+0.003 AUC, +0.006 best F1). AUC improves in 5 of 7 regions for each model, up to +0.08
+  (Reader‑v3, `…144552896_r2`).
+- **The haze effect is systematic.**
+  - Aligning the fibres lowers the mean background probability in **all 14** region × model cases
+    (−0.01 to −0.03).
+  - Fibres at 45° raise it in **all 14** (+0.03 to +0.10).
+  - This is the same behaviour as on PHerc0846B, on independent data.
+- **The haze barely changes the ranking.**
+  - The background rises fairly uniformly, so separating ink from papyrus is almost unaffected: AUC/AP vary
+    by about ±0.01 pooled.
+  - The gain is therefore mainly a cleaner, more readable probability map (darker background, same
+    strokes), not a new ability to find ink.
+  - Reader‑v3 even scores slightly better at 45° on `w00` (+0.02 AUC), which suggests that orientation is
+    not the only factor.
+- **Label precision limits the scores.** The labels are wide hand-drawn strokes, and on some regions they
+  are shifted by 20–40 px relative to the predicted ink (cross-correlation check). This caps the absolute
+  scores, but it affects the three orientations equally.
+
+Full tables: [`results/label_eval/results.md`](results/label_eval/results.md).
+
 ### Interpretation
 
 The models look sensitive to the orientation of the papyrus fibres relative to the pixel grid.
@@ -179,14 +252,32 @@ The models look sensitive to the orientation of the papyrus fibres relative to t
   angles the default preset actually uses.
 - **Training data.** Most training segments probably had fibres roughly aligned with the image axes.
 
-## Practical use
+## Practical use: `fibre_aligned_infer.py`
 
-The simplest improvement, without touching the model:
+A drop-in replacement for villa's `infer`, with the same arguments and the same output:
 
-1. measure the dominant fibre orientation of the render (`fibre_orientation.py`);
-2. rotate the render so the fibres lie on the pixel axes;
-3. run the usual inference;
-4. rotate the prediction back.
+```bash
+# instead of:  python -m vesuvius.ink_detection.inference.infer RENDER.zarr CKPT out.tif [options]
+python scripts/fibre_aligned_infer.py RENDER.zarr argus-v3.pth out.tif \
+       --direction forward --overlap 0.5 --blend-mode hann
+```
+
+1. **Measure.** It measures the dominant fibre orientation of the render (structure tensor on tiles of the
+   middle layer).
+2. **Rotate.** It rotates every layer so the fibres lie on the pixel axes.
+3. **Infer.** It runs the usual `infer` with all your options.
+4. **Rotate back.** It rotates the prediction back and writes `out.tif`, with the same size and dtype as
+   a plain inference.
+
+A sidecar `out.tif.json` records the measured orientation and the rotation used.
+
+Options:
+- `--angle A` forces the rotation.
+- `--measure-only` only prints the measurement.
+- `--min-strength` and `--min-angle` fall back to plain inference when the fibres are not clear or
+  already aligned.
+
+On the PHerc0846B segment above it measures −23.1° (the hand-picked angle was −22°).
 
 A model change is also possible: fine-tune the same architecture with arbitrary-angle rotation
 augmentation, plus a consistency loss towards the fibre-aligned prediction. The checkpoint would then be a
@@ -194,9 +285,13 @@ drop-in replacement. This needs a GPU and labelled data and was not done here.
 
 ## Limitations
 
-- **Scope.** One segment, two models, forward direction only.
-- **No ground truth.** Every angle is compared with 0°, not with ground truth. "Better" at −22° is judged
-  from contrast and by eye, not against labels.
+- **Scope.**
+  - The angle sweep covers one segment (PHerc0846B), two models and the forward direction only.
+  - The label evaluation covers one scroll (PHerc0841, 7 regions), reverse direction.
+- **Ground truth.**
+  - On PHerc0846B every angle is compared with 0°, and "better" at −22° is judged from contrast and by eye.
+  - Against the PHerc0841 labels, the gain is a systematically darker background, with only a small
+    change in AUC/AP. The labels are coarse and partly shifted.
 - **Global orientation.** The fibre orientation is a global estimate from the middle CT layer; it can vary
   locally.
 - **Input interpolation.** The input CT is resampled bilinearly once for non-multiple-of-90° angles, which
@@ -231,6 +326,24 @@ bash scripts/rebuild_figures.sh work/render_28.zarr work/argus_v3 work/reader_v3
 segment, run `fibre_orientation.py` first. The fibre-aligned angle is minus the orientation of the fibre
 family closest to the horizontal.
 
+**Label evaluation.** About 13 GB of surface-volume chunks are downloaded. On CPU, 2 models × 3
+orientations × 7 regions take about 7 h.
+
+```bash
+B=https://huggingface.co/buckets/scrollprize/datasets/resolve/ink/841
+mkdir -p labels
+for s in w00 auto_grown_20260220144552896 auto_grown_20260220174252405; do
+  for f in inklabels_v2 supervision_mask_v2 validation_mask_v2; do
+    curl -L -o labels/${s}_$f.tif $B/$s/${s}_$f.tif
+  done
+  python scripts/eval/prepare_labelled_regions.py 841/$s labels cache regions
+done
+python scripts/eval/run_label_eval.py regions eval_out \
+       --model Argus-v3=argus-v3.pth --model Reader-v3=reader-v3.pth
+python scripts/eval/plot_label_eval.py eval_out regions docs/label_eval \
+       --example auto_grown_20260220174252405_r1
+```
+
 ## Repository content
 
 | file | role |
@@ -241,9 +354,13 @@ family closest to the horizontal.
 | `scripts/compare_models.py` | overlays the curves of several models |
 | `scripts/make_before_after.py` | before/after figures and slider pages for several models |
 | `scripts/make_compare.py` | slider page template (from [depth-offset-editor](https://github.com/sgoutteb/depth-offset-editor)) |
+| `scripts/fibre_aligned_infer.py` | **drop-in fibre-aligned inference**: measure, rotate, `infer`, rotate back |
+| `scripts/eval/prepare_labelled_regions.py` | downloads only the labelled parts of a public ink-label segment, bins to 9.36 µm, writes render-like crops with label and mask |
+| `scripts/eval/run_label_eval.py` | original / aligned / 45° inference per region and model, AUC, AP, F1 against the labels |
+| `scripts/eval/plot_label_eval.py` | label-evaluation figures |
 | `scripts/run_study.sh` | render + all angles + analysis for one model |
 | `scripts/rebuild_figures.sh` | rebuilds every README figure from existing outputs |
-| `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`) |
+| `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`), label evaluation (`label_eval/results.json` / `.md`) |
 | `docs/` | figures and before/after slider pages, served by GitHub Pages at <https://sgoutteb.github.io/ink-rotation-study/> (they also work offline: open `docs/index.html`) |
 
 ## Related
