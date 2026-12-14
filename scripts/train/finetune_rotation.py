@@ -263,7 +263,7 @@ def validate(student, teacher, specs, a, device, angles=(0.0, 15.0, 30.0, 45.0, 
     out = {}
     teach_cache = {}
     for th in angles:
-        mae, bce, n = 0.0, 0.0, 0
+        mae, bce, ms, mt, n = 0.0, 0.0, 0.0, 0.0, 0
         for i in range(len(ds)):
             teach = teach_cache[i] if i in teach_cache else ds[i][0]     # fibre-aligned, angle-independent
             teach_cache[i] = teach
@@ -274,10 +274,13 @@ def validate(student, teacher, specs, a, device, angles=(0.0, 15.0, 30.0, 45.0, 
                 lg = logits_hw(student, stud_t.unsqueeze(0).to(device))
             m = (cov * valid_t.unsqueeze(0)).to(device)
             tgd = tg.to(device)
-            mae += float(((torch.sigmoid(lg) - tgd).abs()[:, 0] * m).sum() / m.sum().clamp_min(1))
+            ps = torch.sigmoid(lg)[:, 0]; den = m.sum().clamp_min(1)
+            mae += float(((ps - tgd[:, 0]).abs() * m).sum() / den)
+            ms += float((ps * m).sum() / den); mt += float((tgd[:, 0] * m).sum() / den)
             bce += float(masked_loss(lg, tgd, m, 0.0))
             n += 1
-        out[f"{th:g}"] = {"mae": mae / n, "bce": bce / n}
+        out[f"{th:g}"] = {"mae": round(mae / n, 4), "bce": round(bce / n, 4),
+                          "mean_student": round(ms / n, 4), "mean_teacher": round(mt / n, 4)}
     student.train()
     return out
 
@@ -328,8 +331,12 @@ def main():
     ap.add_argument("--steps", type=int, default=8000)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--accum", type=int, default=1, help="gradient accumulation steps")
-    ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd",
+                    help="sgd (default) = as the original Argus-v3 training (Nesterov, momentum 0.99); "
+                         "AdamW moves every weight by about lr per step and made a first run drift")
+    ap.add_argument("--lr", type=float, default=None, help="default: 1e-3 for sgd, 1e-5 for adamw")
+    ap.add_argument("--momentum", type=float, default=0.99)
+    ap.add_argument("--weight-decay", type=float, default=3e-5)
     ap.add_argument("--warmup", type=int, default=200)
     ap.add_argument("--student-size", type=int, default=256, help="student patch (px, multiple of 32)")
     ap.add_argument("--teacher-size", type=int, default=448, help="teacher patch (px, multiple of 32)")
@@ -375,8 +382,13 @@ def main():
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    opt = torch.optim.AdamW([p for p in student.parameters() if p.requires_grad], lr=a.lr,
-                            weight_decay=a.weight_decay)
+    if a.lr is None:
+        a.lr = 1e-3 if a.optimizer == "sgd" else 1e-5
+    params = [p for p in student.parameters() if p.requires_grad]
+    if a.optimizer == "sgd":
+        opt = torch.optim.SGD(params, lr=a.lr, momentum=a.momentum, nesterov=True, weight_decay=a.weight_decay)
+    else:
+        opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / max(1, a.warmup)) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / a.steps))))
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
@@ -385,6 +397,9 @@ def main():
     if a.resume:
         st = torch.load(a.resume, map_location="cpu", weights_only=False)
         student.model.load_state_dict(st["student"])
+        prev_opt = st.get("optimizer_name", "adamw")
+        if prev_opt != a.optimizer:
+            raise SystemExit(f"--resume: the run used {prev_opt}, not {a.optimizer}; start a new run instead")
         opt.load_state_dict(st["optimizer"]); sched.load_state_dict(st["scheduler"])
         scaler.load_state_dict(st["scaler"])
         step0, history = int(st["step"]), st["history"]
@@ -400,7 +415,7 @@ def main():
     dl = DataLoader(ds, batch_size=a.batch, num_workers=a.workers, shuffle=False, drop_last=True,
                     persistent_workers=a.workers > 0, pin_memory=device.type == "cuda")
 
-    print(f"[run] {a.steps} steps x batch {a.batch} x accum {a.accum}, student {a.student_size}, teacher "
+    print(f"[run] {a.optimizer} lr {a.lr:g}, {a.steps} steps x batch {a.batch} x accum {a.accum}, student {a.student_size}, teacher "
           f"{a.teacher_size}, raw {a.raw_size}, depth {depth}, device {device}", flush=True)
     if step0 == 0:
         v = validate(student, teacher, val_specs, a, device)
@@ -413,6 +428,7 @@ def main():
         save(out / "last.pth", payload, student.model, step, a, history)
         torch.save({"student": student.model.state_dict(), "optimizer": opt.state_dict(),
                     "scheduler": sched.state_dict(), "scaler": scaler.state_dict(), "step": step,
+                    "optimizer_name": a.optimizer,
                     "history": history}, out / "resume.pt.tmp")
         os.replace(out / "resume.pt.tmp", out / "resume.pt")
         json.dump(history, open(out / "history.json", "w"), indent=1)
