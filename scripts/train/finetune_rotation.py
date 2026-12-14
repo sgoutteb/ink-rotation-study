@@ -9,7 +9,14 @@ Self-distillation, no labels needed:
   * student = a copy of the same checkpoint, trained. It sees the same patch rotated by a random angle
     theta in [0, 360) (25 % of the time an exact multiple of 90 deg, i.e. no interpolation, like `infer`);
   * target = the teacher probability map rotated by (theta - alpha) onto the student patch;
-  * loss = masked BCE between student logits and that soft target (+ optional soft Dice).
+  * loss = masked BCE between student logits and that soft target (+ optional soft Dice), weighted by the
+    Hann window `infer` uses to blend its patches (the patch centre matters most).
+
+The teacher is computed exactly as `infer` does by default: patches of the checkpoint's crop_size (384 px for
+Argus-v3), each normalised on its own (robust MAD), stride half a patch (overlap 0.5), blended with a Hann
+window, sigmoid before upsampling. The student is one such patch normalised on its own, like one `infer` patch. So teacher and student see the same context and
+normalisation, and the only thing the student has to learn is the angle. (A first version ran the teacher on
+one 448 px patch and the student on 256 px: the student also had to learn that change, and it washed out.)
 
 The written checkpoint has the same layout as the original ({"model", "config", "step"}), so it is a drop-in
 replacement for `python -m vesuvius.ink_detection.inference.infer RENDER.zarr NEW.pth out.tif ...`.
@@ -81,6 +88,51 @@ def border_mask(size, border):
     m = np.zeros((size, size), np.float32)
     m[border:size - border, border:size - border] = 1
     return m
+
+
+def hann2d(size):
+    """Hann blend weight of `infer` (villa compute_importance_map_2d, mode hann: floored at 0.001)."""
+    w = np.hanning(size).astype(np.float32)
+    w = np.outer(w, w); w /= max(float(w.max()), 1e-12)
+    return np.maximum(w, 0.001).astype(np.float32)
+
+
+def tile_positions(length, patch, stride):
+    """villa infer _sliding_positions_1d: regular grid plus a last position flush with the end."""
+    if length <= patch:
+        return [0]
+    pos = list(range(0, length - patch + 1, max(1, stride)))
+    if pos[-1] != length - patch:
+        pos.append(length - patch)
+    return pos
+
+
+def _pct_sorted(s, q):
+    """numpy-style linear percentile of rows already sorted along dim 1."""
+    n = s.shape[1]
+    pos = q * (n - 1)
+    lo = int(math.floor(pos)); hi = min(lo + 1, n - 1); f = pos - lo
+    return s[:, lo] * (1 - f) + s[:, hi] * f
+
+
+def normalize_robust_t(x):
+    """Torch version of vesuvius normalize_robust (defaults: clip 1/99 percentiles, median, 1.4826 MAD,
+    same fallbacks), one normalisation per item of the batch. x: N,... float32 -> same shape."""
+    shp = x.shape
+    v = x.reshape(shp[0], -1).float()
+    std_pre = v.std(dim=1, unbiased=False)
+    s = torch.sort(v, dim=1).values
+    lo, hi = _pct_sorted(s, 0.01), _pct_sorted(s, 0.99)
+    v = torch.maximum(torch.minimum(v, hi[:, None]), lo[:, None])
+    s = torch.maximum(torch.minimum(s, hi[:, None]), lo[:, None])      # clipping keeps the order
+    med = _pct_sorted(s, 0.5)
+    mad = _pct_sorted(torch.sort((v - med[:, None]).abs(), dim=1).values, 0.5)
+    smad = 1.4826 * mad
+    span = (hi - lo) / 2
+    fb = torch.where(std_pre >= 1e-6, std_pre, torch.where(span >= 1e-6, span, torch.ones_like(span)))
+    smad = torch.where(torch.isfinite(smad) & (smad >= 1e-6), smad, fb)
+    out = (v - med[:, None]) / smad[:, None]
+    return torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).reshape(shp)
 
 
 # ----------------------------------------------------------------------------- data
@@ -183,7 +235,8 @@ class RotationPairs(Dataset):
             theta = float(rng.uniform(0, 360))
 
         t_angles = [alpha, alpha + 90.0] if self.teacher_tta else [alpha]
-        teach = np.stack([normalize_robust(rot_stack(raw, a, self.T)) for a in t_angles])
+        # teacher: raw (rotated) intensities; it is tiled and each tile normalised on the GPU, like `infer`
+        teach = np.stack([rot_stack(raw, a, self.T) for a in t_angles])
         stud = normalize_robust(rot_stack(raw, theta, self.S))
         valid = (rot_crop((raw != 0).all(axis=0).astype(np.float32), theta, self.S, order=0) > 0.5)
         return (torch.from_numpy(np.ascontiguousarray(teach, np.float32)).unsqueeze(1),   # K,1,Z,T,T
@@ -207,27 +260,45 @@ def build(ckpt_path):
               flush=True)
     model = TargetModel(base, input_pad_depth_to=config.model.input_pad_depth_to)
     depth = int(config.model.crop_size[0])
+    model.infer_patch = int(config.model.crop_size[1])        # the patch size `infer` tiles with
     return payload, base, model, depth
 
 
-def logits_hw(model, x):
-    y = model(x)
-    if y.shape[-2:] != x.shape[-2:]:
-        y = F.interpolate(y.float(), size=x.shape[-2:], mode="bilinear", align_corners=False)
-    return y.float()
+def probs_hw(model, x):
+    """Probabilities at the input size, as `infer` computes them (logits_to_probabilities: sigmoid, then
+    bilinear upsampling to the patch size)."""
+    p = model(x).float().sigmoid()
+    if p.shape[-2:] != x.shape[-2:]:
+        p = F.interpolate(p, size=x.shape[-2:], mode="bilinear", align_corners=False)
+    return p
 
 
 @torch.no_grad()
-def teacher_targets(teacher, teach, deltas, S, T_border, chunk=2):
-    """teach: B,K,1,Z,T,T -> soft target B,1,S,S and coverage mask B,S,S (CPU numpy rotation, same
-    convention as the inputs)."""
-    B, K = teach.shape[:2]
-    flat = teach.flatten(0, 1)
+def teacher_probs(teacher, teach, patch, stride, chunk=8):
+    """teach: N,1,Z,T,T raw intensities (on the device) -> N,T,T probabilities (numpy), computed like
+    `infer`: patch x patch tiles, each normalised on its own, Hann-blended."""
+    N, _, Z, T, _ = teach.shape
+    pos = tile_positions(T, patch, stride)
+    boxes = [(y, x) for y in pos for x in pos]
+    tiles = torch.stack([teach[:, :, :, y:y + patch, x:x + patch] for y, x in boxes], 1)   # N,nT,1,Z,P,P
+    tiles = tiles.flatten(0, 1)
     ps = []
-    with torch.autocast("cuda", dtype=torch.float16, enabled=flat.is_cuda):
-        for i in range(0, flat.shape[0], chunk):
-            ps.append(torch.sigmoid(logits_hw(teacher, flat[i:i + chunk])).cpu())
-    p = torch.cat(ps).numpy()[:, 0]                                                    # B*K,T,T
+    for i in range(0, tiles.shape[0], chunk):
+        t = normalize_robust_t(tiles[i:i + chunk])
+        with torch.autocast("cuda", dtype=torch.float16, enabled=t.is_cuda):
+            ps.append(probs_hw(teacher, t)[:, 0])
+    ps = torch.cat(ps).reshape(N, len(boxes), patch, patch)
+    w = torch.from_numpy(hann2d(patch)).to(ps.device)
+    acc = torch.zeros((N, T, T), device=ps.device); wsum = torch.zeros((T, T), device=ps.device)
+    for j, (y, x) in enumerate(boxes):
+        acc[:, y:y + patch, x:x + patch] += ps[:, j] * w
+        wsum[y:y + patch, x:x + patch] += w
+    return (acc / wsum).cpu().numpy()
+
+
+def targets_from_probs(p, B, K, deltas, S, T_border):
+    """p: B*K,T,T teacher probabilities -> soft target B,1,S,S and coverage mask B,S,S (CPU numpy rotation,
+    same convention as the inputs)."""
     T = p.shape[-1]
     bm = border_mask(T, T_border)
     tg = np.zeros((B, S, S), np.float32); cov = np.zeros((B, S, S), np.float32)
@@ -242,51 +313,71 @@ def teacher_targets(teacher, teach, deltas, S, T_border, chunk=2):
     return torch.from_numpy(tg).unsqueeze(1), torch.from_numpy(cov)
 
 
-def masked_loss(logits, target, mask, dice_weight):
-    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")[:, 0]
+def teacher_targets(teacher, teach, deltas, S, T_border, patch, stride, chunk=8):
+    """teach: B,K,1,Z,T,T raw -> soft target B,1,S,S and coverage mask B,S,S."""
+    B, K = teach.shape[:2]
+    p = teacher_probs(teacher, teach.flatten(0, 1), patch, stride, chunk)
+    return targets_from_probs(p, B, K, deltas, S, T_border)
+
+
+def masked_loss(prob, target, mask, dice_weight):
+    """Weighted BCE on probabilities (float32; the student output is upsampled as probabilities, like
+    `infer`, so the loss is computed on what `infer` will write)."""
+    p = prob.float().clamp(1e-6, 1 - 1e-6)[:, 0]; t = target.float()[:, 0]
+    bce = -(t * torch.log(p) + (1 - t) * torch.log1p(-p))
     loss = (bce * mask).sum() / mask.sum().clamp_min(1.0)
     if dice_weight > 0:
-        p = torch.sigmoid(logits)[:, 0] * mask; t = target[:, 0] * mask
+        p = p * mask; t = t * mask
         dice = 1 - (2 * (p * t).sum() + 1) / (p.sum() + t.sum() + 1)
         loss = loss + dice_weight * dice
     return loss
 
 
 # ----------------------------------------------------------------------------- validation
+_VAL_CACHE = {}   # per validation set: the fixed dataset and the teacher probabilities (the teacher is frozen)
+
+
 @torch.no_grad()
-def validate(student, teacher, specs, a, device, angles=(0.0, 15.0, 30.0, 45.0, 60.0, 75.0)):
-    """Mean |student - fibre-aligned teacher| and mean student probability for fixed crops at fixed
-    angles. At step 0 the student is the original model, so this is the baseline."""
+def validate(student, teacher, specs, a, device, key="val", angles=(0.0, 15.0, 30.0, 45.0, 60.0, 75.0)):
+    """Mean |student - fibre-aligned teacher| and mean probabilities for fixed crops at fixed angles, plus
+    "aligned": the student sees exactly the teacher's orientation (theta = alpha), so its error there is the
+    floor that tiling and the alpha + 90 view leave. At step 0 the student is the original model: baseline."""
     student.eval()
-    ds = RotationPairs(specs, a.val_items, a.raw_size, a.teacher_size, a.student_size, a.depth, 0,
-                       0.0, a.teacher_tta, a.min_local_strength, seed=1234, fixed=True)
+    if key not in _VAL_CACHE:
+        ds = RotationPairs(specs, a.val_items, a.raw_size, a.teacher_size, a.student_size, a.depth, 0,
+                           0.0, a.teacher_tta, a.min_local_strength, seed=1234, fixed=True)
+        probs = [teacher_probs(teacher, ds[i][0].to(device), a.student_size, a.teacher_stride, a.teacher_chunk)
+                 for i in range(len(ds))]
+        _VAL_CACHE[key] = (ds, probs)
+    ds, probs = _VAL_CACHE[key]
+    K = probs[0].shape[0]
+    w = torch.from_numpy(hann2d(a.student_size) if a.student_weight == "hann"
+                         else np.ones((a.student_size,) * 2, np.float32)).to(device)
     out = {}
-    teach_cache = {}
-    for th in angles:
+    for th in (*angles, None):
         mae, bce, ms, mt, n = 0.0, 0.0, 0.0, 0.0, 0
         for i in range(len(ds)):
-            teach = teach_cache[i] if i in teach_cache else ds[i][0]     # fibre-aligned, angle-independent
-            teach_cache[i] = teach
             stud_t, valid_t, deltas_t = _student_at(ds, i, th)          # same crop, forced angle
-            tg, cov = teacher_targets(teacher, teach.unsqueeze(0).to(device), deltas_t.unsqueeze(0),
-                                      a.student_size, a.teacher_border, a.teacher_chunk)
+            tg, cov = targets_from_probs(probs[i], 1, K, deltas_t.unsqueeze(0), a.student_size, a.teacher_border)
             with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-                lg = logits_hw(student, stud_t.unsqueeze(0).to(device))
-            m = (cov * valid_t.unsqueeze(0)).to(device)
+                pr = probs_hw(student, stud_t.unsqueeze(0).to(device))
+            m = (cov * valid_t.unsqueeze(0)).to(device) * w
             tgd = tg.to(device)
-            ps = torch.sigmoid(lg)[:, 0]; den = m.sum().clamp_min(1)
+            ps = pr[:, 0]; den = m.sum().clamp_min(1)
             mae += float(((ps - tgd[:, 0]).abs() * m).sum() / den)
             ms += float((ps * m).sum() / den); mt += float((tgd[:, 0] * m).sum() / den)
-            bce += float(masked_loss(lg, tgd, m, 0.0))
+            bce += float(masked_loss(pr, tgd, m, 0.0))
             n += 1
-        out[f"{th:g}"] = {"mae": round(mae / n, 4), "bce": round(bce / n, 4),
-                          "mean_student": round(ms / n, 4), "mean_teacher": round(mt / n, 4)}
+        out["aligned" if th is None else f"{th:g}"] = {
+            "mae": round(mae / n, 4), "bce": round(bce / n, 4),
+            "mean_student": round(ms / n, 4), "mean_teacher": round(mt / n, 4)}
     student.train()
     return out
 
 
 def _student_at(ds, i, theta):
-    """Student input of item i of a fixed dataset, at a forced angle."""
+    """Student input of item i of a fixed dataset, at a forced angle (None: theta = alpha, the teacher's
+    orientation)."""
     ds._lazy()
     rng = np.random.default_rng((ds.seed, i))
     si = rng.choice(len(ds.sources), p=ds.p_source)
@@ -301,6 +392,8 @@ def _student_at(ds, i, theta):
     mid = raw[ds.depth // 2]
     a_loc, s_loc, _ = measure_alignment(mid, mid > 0, tile=ds.raw)
     alpha = a_loc if s_loc >= ds.min_local_strength else src.alpha
+    if theta is None:
+        theta = alpha
     stud = normalize_robust(rot_stack(raw, theta, ds.S))
     valid = rot_crop((raw != 0).all(axis=0).astype(np.float32), theta, ds.S, order=0) > 0.5
     t_angles = [alpha, alpha + 90.0] if ds.teacher_tta else [alpha]
@@ -334,13 +427,23 @@ def main():
     ap.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd",
                     help="sgd (default) = as the original Argus-v3 training (Nesterov, momentum 0.99); "
                          "AdamW moves every weight by about lr per step and made a first run drift")
-    ap.add_argument("--lr", type=float, default=None, help="default: 1e-3 for sgd, 1e-5 for adamw")
+    ap.add_argument("--lr", type=float, default=None, help="default: 1e-4 for sgd, 1e-5 for adamw")
     ap.add_argument("--momentum", type=float, default=0.99)
     ap.add_argument("--weight-decay", type=float, default=3e-5)
     ap.add_argument("--warmup", type=int, default=200)
-    ap.add_argument("--student-size", type=int, default=256, help="student patch (px, multiple of 32)")
-    ap.add_argument("--teacher-size", type=int, default=448, help="teacher patch (px, multiple of 32)")
-    ap.add_argument("--teacher-border", type=int, default=32, help="teacher border ignored (px)")
+    ap.add_argument("--student-size", type=int, default=None,
+                    help="student patch (px); default: the patch `infer` uses, crop_size of the checkpoint "
+                         "(384 for Argus-v3)")
+    ap.add_argument("--teacher-size", type=int, default=None,
+                    help="teacher area (px), tiled with student-size patches like `infer`; default: the "
+                         "smallest multiple of the stride covering the student at 45 deg")
+    ap.add_argument("--teacher-stride", type=int, default=None,
+                    help="teacher tile stride (px); default student-size / 2 = `infer` default overlap 0.5")
+    ap.add_argument("--student-weight", choices=["hann", "flat"], default="hann",
+                    help="loss weight over the student patch: hann = the `infer` blend weight (default)")
+    ap.add_argument("--no-val-train", dest="val_train", action="store_false",
+                    help="skip the extra validation on fixed crops of the training renders")
+    ap.add_argument("--teacher-border", type=int, default=16, help="teacher border ignored (px)")
     ap.add_argument("--raw-size", type=int, default=None, help="raw crop (default: teacher * sqrt 2)")
     ap.add_argument("--z-jitter", type=int, default=2, help="random shift of the layer window")
     ap.add_argument("--p-exact90", type=float, default=0.25)
@@ -348,8 +451,8 @@ def main():
                     help="teacher at alpha only (default: mean of alpha and alpha + 90)")
     ap.add_argument("--min-local-strength", type=float, default=0.15)
     ap.add_argument("--dice", type=float, default=0.0, help="weight of an extra soft Dice term")
-    ap.add_argument("--teacher-chunk", type=int, default=2,
-                    help="teacher patches per forward pass (lower it if the GPU runs out of memory)")
+    ap.add_argument("--teacher-chunk", type=int, default=8,
+                    help="teacher tiles per forward pass (lower it if the GPU runs out of memory)")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--val-items", type=int, default=16)
@@ -362,12 +465,6 @@ def main():
                     help="save and stop cleanly after this many hours (e.g. 11.3 on Kaggle, 12 h sessions)")
     a = ap.parse_args()
 
-    if a.raw_size is None:
-        a.raw_size = int(math.ceil(a.teacher_size * math.sqrt(2) / 32) * 32)
-    need = a.student_size * math.sqrt(2) / 2
-    if need > a.teacher_size / 2 - a.teacher_border:
-        print(f"[warn] the student corners at 45 deg ({need:.0f} px from the centre) fall in the teacher "
-              f"border; increase --teacher-size", flush=True)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -377,13 +474,29 @@ def main():
     payload, base, student, depth = build(a.init)
     _, _, teacher, _ = build(a.init)
     a.depth = depth
+    if a.student_size is None:
+        a.student_size = student.infer_patch
+    elif a.student_size != student.infer_patch:
+        print(f"[warn] student {a.student_size} px but `infer` uses {student.infer_patch} px patches with this "
+              f"checkpoint: the training does not match inference", flush=True)
+    if a.teacher_stride is None:
+        a.teacher_stride = a.student_size // 2
+    if a.teacher_size is None:
+        st = a.teacher_stride
+        a.teacher_size = int(math.ceil((a.student_size * math.sqrt(2) + 2 * a.teacher_border) / st) * st)
+    if a.raw_size is None:
+        a.raw_size = int(math.ceil(a.teacher_size * math.sqrt(2) / 32) * 32)
+    need = a.student_size * math.sqrt(2) / 2
+    if need > a.teacher_size / 2 - a.teacher_border + 1:
+        print(f"[warn] the student corners at 45 deg ({need:.0f} px from the centre) fall in the teacher "
+              f"border; increase --teacher-size", flush=True)
     student.to(device).train()
     teacher.to(device).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
 
     if a.lr is None:
-        a.lr = 1e-3 if a.optimizer == "sgd" else 1e-5
+        a.lr = 1e-4 if a.optimizer == "sgd" else 1e-5     # sgd 1e-3 drifted on Kaggle (momentum 0.99)
     params = [p for p in student.parameters() if p.requires_grad]
     if a.optimizer == "sgd":
         opt = torch.optim.SGD(params, lr=a.lr, momentum=a.momentum, nesterov=True, weight_decay=a.weight_decay)
@@ -416,11 +529,22 @@ def main():
                     persistent_workers=a.workers > 0, pin_memory=device.type == "cuda")
 
     print(f"[run] {a.optimizer} lr {a.lr:g}, {a.steps} steps x batch {a.batch} x accum {a.accum}, student {a.student_size}, teacher "
-          f"{a.teacher_size}, raw {a.raw_size}, depth {depth}, device {device}", flush=True)
+          f"{a.teacher_size} (tiles {a.student_size}, stride {a.teacher_stride}), raw {a.raw_size}, depth {depth}, "
+          f"device {device}", flush=True)
+    history.setdefault("val_train", {})
+
+    def run_validation(step):
+        tag = f"step {step}" + (" (original model)" if step == 0 else "")
+        v = validate(student, teacher, val_specs, a, device, key="val")
+        history["val"][str(step)] = v
+        print(f"[val] {tag} " + json.dumps(v), flush=True)
+        if a.val_train and a.val_source:
+            v = validate(student, teacher, specs, a, device, key="val_train")
+            history["val_train"][str(step)] = v
+            print(f"[val-train] {tag} " + json.dumps(v), flush=True)
+
     if step0 == 0:
-        v = validate(student, teacher, val_specs, a, device)
-        history["val"]["0"] = v
-        print("[val] step 0 (original model) " + json.dumps(v), flush=True)
+        run_validation(0)
 
     def checkpoint(step, numbered):
         if numbered:
@@ -433,15 +557,17 @@ def main():
         os.replace(out / "resume.pt.tmp", out / "resume.pt")
         json.dump(history, open(out / "history.json", "w"), indent=1)
 
+    wmap = torch.from_numpy(hann2d(a.student_size) if a.student_weight == "hann"
+                            else np.ones((a.student_size,) * 2, np.float32)).to(device)
     t0 = time.time(); step = step0; run_loss = 0.0; micro = 0
     opt.zero_grad(set_to_none=True)
     for teach, stud, deltas, valid in dl:
         tg, cov = teacher_targets(teacher, teach.to(device, non_blocking=True), deltas, a.student_size,
-                                  a.teacher_border, a.teacher_chunk)
-        mask = (cov * valid).to(device)
+                                  a.teacher_border, a.student_size, a.teacher_stride, a.teacher_chunk)
+        mask = (cov * valid).to(device) * wmap
         with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-            lg = logits_hw(student, stud.to(device, non_blocking=True))
-        loss = masked_loss(lg, tg.to(device), mask, a.dice) / a.accum
+            pr = probs_hw(student, stud.to(device, non_blocking=True))
+        loss = masked_loss(pr, tg.to(device), mask, a.dice) / a.accum
         scaler.scale(loss).backward()
         run_loss += float(loss.detach()) * a.accum; micro += 1
         if micro % a.accum:
@@ -458,9 +584,7 @@ def main():
             history["train"].append([step, run_loss / (a.log_every * a.accum)])
             run_loss = 0.0
         if step % a.val_every == 0 or step == a.steps:
-            v = validate(student, teacher, val_specs, a, device)
-            history["val"][str(step)] = v
-            print(f"[val] step {step} " + json.dumps(v), flush=True)
+            run_validation(step)
         if step % a.save_every == 0 or step == a.steps:
             checkpoint(step, True)
         if step >= a.steps:

@@ -6,14 +6,22 @@ inference pipeline stay the same; only the weights change.
 
 ## Principle: self-distillation, no labels
 
-- **Teacher.** The original checkpoint, frozen. It sees each patch rotated so that the papyrus fibres
-  lie on the pixel axes, its best case. By default it sees the patch at α and α + 90°, and the two
+- **Teacher.** The original checkpoint, frozen. It sees the area rotated so that the papyrus fibres
+  lie on the pixel axes, its best case. By default it sees it at α and α + 90°, and the two
   predictions are averaged.
-- **Student.** A trainable copy of the same checkpoint. It sees the same patch at a random angle
-  θ ∈ [0, 360). 25 % of the time θ is an exact multiple of 90°, with no interpolation, as in `infer`.
+  - It is computed **exactly as `infer` does**: patches of the checkpoint's `crop_size` (384 px for
+    Argus‑v3), each normalised on its own, stride half a patch (overlap 0.5), blended with a Hann
+    window.
+- **Student.** A trainable copy of the same checkpoint. It sees one `infer`-sized patch of the same
+  area at a random angle θ ∈ [0, 360). 25 % of the time θ is an exact multiple of 90°, with no
+  interpolation, as in `infer`.
 - **Target.** The teacher probability map, rotated by θ − α onto the student patch. The teacher's
   border and the pixels outside the surface are ignored.
-- **Loss.** Masked BCE between the student logits and the soft target, with an optional soft Dice term.
+- **Loss.** BCE between the student probability and the soft target, weighted by the Hann window `infer`
+  blends with (the patch centre counts most), with an optional soft Dice term.
+
+So teacher and student differ only by the angle: same patch size, same normalisation, same
+upsampling as `infer`.
 
 The student learns to reproduce, at any angle, what the original model gives with the fibres aligned.
 No ink labels are used, so any unlabelled surface render can serve as training data.
@@ -52,8 +60,9 @@ Each `--source` is `PATH[,forward|reverse[,Z0]]`:
 |---|---|
 | steps | 8000 |
 | batch | 4 |
-| optimiser | AdamW, lr 5·10⁻⁵, cosine, 200 warm-up steps |
-| patch size | student 256 px, teacher 448 px (raw crop 640 px) |
+| optimiser | SGD Nesterov, momentum 0.99, lr 10⁻⁴, cosine, 200 warm-up steps |
+| patch size | student = `infer` patch (384 px for Argus‑v3); teacher area 576 px, tiled with 384 px patches, stride 192 (raw crop 832 px) |
+| exact multiples of 90° | 25 % (`--p-exact90`; 0.5 in the Kaggle notebook) |
 | depth jitter | ±2 layers |
 
 A checkpoint is saved every 2000 steps (`ckpt_XXXXXX.pth`, plus `last.pth`), and `history.json` is
@@ -61,7 +70,7 @@ written alongside.
 
 **Out of GPU memory?** Try, in this order:
 1. `--batch 2 --accum 2`;
-2. `--teacher-chunk 1`;
+2. `--teacher-chunk 2` (teacher patches per forward pass, default 8);
 3. `--batch 1 --accum 4`.
 
 **Data loading too slow?** Raise `--workers`. On Windows, keep the renders on a local SSD.
@@ -103,15 +112,22 @@ two sessions.
 ### What the log shows
 
 ```
-[val] step 0 (original model) {"0": {"mae": ...}, "15": {...}, "30": {...}, "45": {...}, ...}
-[train] step 50/8000 loss 0.49 lr ... 1.4 s/step, eta 3.1 h
+[val] step 0 (original model) {"0": {"mae": ..., "mean_student": ..., "mean_teacher": ...}, "15": {...}, ..., "aligned": {...}}
+[val-train] step 0 (original model) {...}
+[train] step 50/8000 loss 0.51 lr ... 1.9 s/step, eta 4.1 h
 [val] step 1000 {...}
 ```
 
-- **`[val]`** gives, for fixed held-out crops at fixed angles, the mean |student − fibre-aligned teacher|.
+- **`[val]`** gives, for fixed held-out crops at fixed angles, the mean |student − fibre-aligned teacher|
+  (`mae`) and the mean probabilities of both.
+- **`aligned`** is the student at the teacher's own orientation (θ = α): the error floor left by the
+  tiling and the α + 90° view.
+- **`[val-train]`** is the same on fixed crops of the training renders. If it improves while `[val]`
+  does not, the model learns but does not transfer.
 - **Step 0** is the original model. Its error has a peak at the angles where the fibres are diagonal.
-- **Success** means the curve becomes flat and low at all angles, while the error at the aligned angle
-  does not rise.
+- **Success** means the curve becomes flat and close to the `aligned` floor at all angles, while
+  `mean_student` stays close to `mean_teacher`. A falling `mean_student` means the map is washing out.
+- The train loss is a BCE against soft targets: it has a high floor and says little; read `[val]`.
 
 ## Evaluate the new checkpoint
 
@@ -135,10 +151,25 @@ The new `.pth` replaces the original in any command.
 
 - **Tested on CPU only, on tiny patches.** The test covered:
   - the geometry (the rotation composition is consistent and 90° matches `np.rot90`);
-  - a 3-step training run;
+  - a 3-step training run, and a 1-step run at the default sizes (384 px student, 576 px tiled teacher);
+  - the GPU normalisation of the teacher patches, identical to villa `normalize_robust` (max difference
+    7·10⁻⁷);
+  - the tiled teacher against villa `infer` on a 512 px crop: mean difference 0.002, max 0.004, which
+    is the uint8 rounding of the `infer` output;
   - the written checkpoint, which has the same 508 keys as Argus‑v3 and is accepted by `infer`;
   - the Kaggle workflow, simulated with Python 3.12 and villa used from source: pack, extract, stop with
     `--max-hours`, `--resume`.
 - **Licence.** Argus‑v3 (ruiconte) and Reader‑v3 (Domenico Russo) are MIT. Derived weights must keep both
   copyright notices.
-- **Not yet trained on a GPU:** no result is claimed here yet.
+- **First Kaggle runs (December 2026): not successful yet.** They used an earlier version of the
+  script, where the teacher ran on one 448 px patch and the student on one 256 px patch.
+  - Step 0 on PHerc0846B reproduces the haze profile of the study: the error against the aligned
+    teacher peaks at 15–30° (0.115–0.126, against 0.056–0.070 at the other angles).
+  - With AdamW (lr 10⁻⁵) and with SGD (lr 10⁻³ and 10⁻⁴), the student became nearly angle-independent
+    but washed out: its mean probability fell from about 0.34 to 0.27–0.30 (teacher 0.355), and the
+    mean error rose above the original model's.
+  - Likely cause: teacher and student did not see the same context and normalisation (448 vs 256 px,
+    while `infer` itself uses 384 px patches), so the student also had to learn that change. The current
+    version computes the teacher exactly as `infer` and trains the student at the `infer` patch size.
+- **No improved checkpoint is claimed yet.** Until a run passes both checks above, use the original
+  model with `fibre_aligned_infer.py`.
