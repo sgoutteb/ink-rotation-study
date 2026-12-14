@@ -149,7 +149,7 @@ The new `.pth` replaces the original in any command.
 
 ## Status
 
-- **Tested on CPU only, on tiny patches.** The test covered:
+- **Checked on CPU first, on small patches.** The checks covered:
   - the geometry (the rotation composition is consistent and 90° matches `np.rot90`);
   - a 3-step training run, and a 1-step run at the default sizes (384 px student, 576 px tiled teacher);
   - the GPU normalisation of the teacher patches, identical to villa `normalize_robust` (max difference
@@ -171,5 +171,38 @@ The new `.pth` replaces the original in any command.
   - Likely cause: teacher and student did not see the same context and normalisation (448 vs 256 px,
     while `infer` itself uses 384 px patches), so the student also had to learn that change. The current
     version computes the teacher exactly as `infer` and trains the student at the `infer` patch size.
-- **No improved checkpoint is claimed yet.** Until a run passes both checks above, use the original
-  model with `fibre_aligned_infer.py`.
+- **Kaggle run with the current version (December 2026): the method works, but the result does not
+  transfer yet.**
+  - **Setup:** SGD with lr 10⁻⁴, 50 % exact multiples of 90°, batch 4, T4 GPU at 2.7 s/step. The 5
+    training renders come from PHerc0306B, 0175A, 0826, 0483B and one more; PHerc0846B is held out.
+  - **Step 0 is consistent:** at the teacher's own orientation (`aligned`), student and teacher give
+    the same mean probability (0.391 vs 0.396 on 846B, 0.223 vs 0.223 on the training renders).
+  - **Results** (mean |student − fibre-aligned teacher|, fixed crops):
+
+    | | angle | step 0 | step 1000 | step 2000 |
+    |---|---|---|---|---|
+    | training renders | 0° | 0.027 | 0.022 | 0.022 |
+    | | 30° | 0.061 | 0.033 | 0.032 |
+    | | 45° (haze peak) | 0.125 | 0.037 | 0.035 |
+    | | 60° | 0.104 | 0.037 | 0.035 |
+    | | aligned (floor) | 0.024 | 0.021 | 0.021 |
+    | PHerc0846B (held out) | 0° | 0.068 | 0.097 | 0.097 |
+    | | 30° (haze peak) | 0.138 | 0.111 | 0.109 |
+    | | 60° | 0.045 | 0.075 | 0.074 |
+    | | aligned (floor) | 0.041 | 0.068 | 0.067 |
+
+  - **On the training renders,** the haze is almost gone: the error at the peak is divided by 3.5, and
+    the mean probability stays on the teacher's (0.219 vs 0.222 at 45°, against 0.336 at step 0).
+  - **On PHerc0846B,** the haze peak shrinks, but everything else gets worse, the aligned floor included.
+    The map washes out: mean probability 0.31–0.34 against 0.40 for the teacher. The numbers were stable
+    between steps 1000 and 2000.
+  - **Reading:** the student learns the rotation consistency, but with five renders it also adapts to
+    their appearance and partly forgets how to handle another scroll.
+  - **Next:**
+    - add the target segment to the training set (self-distillation needs no labels, so this is
+      unsupervised adaptation; the PHerc0841 evaluation set stays out);
+    - add a penalty keeping the weights close to the original ones (L2-SP);
+    - add more scrolls;
+    - then test on the PHerc0841 labels.
+- **No improved checkpoint is released.** Until a run passes both checks above, use the original model
+  with `fibre_aligned_infer.py`.

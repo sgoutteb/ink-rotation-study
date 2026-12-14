@@ -303,8 +303,13 @@ inference. An experimental script is provided in [`scripts/train/`](scripts/trai
 - no labels needed;
 - sized for a 12 GB GPU.
 
-It has been checked end to end on CPU (geometry, training steps, checkpoint accepted by `infer`) but not
-yet trained on a GPU, so no result is claimed for it yet.
+**First GPU result (work in progress).** A 2000-step run on a free Kaggle GPU (5 unlabelled renders)
+removes most of the haze on the training renders: at 45°, the error against the fibre-aligned
+prediction falls from 0.125 to 0.035, close to the 0.021 floor, with no washing out. On PHerc0846B,
+which was not in the training set, the same weights do worse than the original model. The method works,
+but this run does not transfer to an unseen scroll. Details and next steps are in
+[`scripts/train/README.md`](scripts/train/README.md#status). No improved checkpoint is released; use
+`fibre_aligned_infer.py` with the original model.
 
 ## Limitations
 
