@@ -10,7 +10,9 @@ Self-distillation, no labels needed:
     theta in [0, 360) (25 % of the time an exact multiple of 90 deg, i.e. no interpolation, like `infer`);
   * target = the teacher probability map rotated by (theta - alpha) onto the student patch;
   * loss = masked BCE between student logits and that soft target (+ optional soft Dice), weighted by the
-    Hann window `infer` uses to blend its patches (the patch centre matters most).
+    Hann window `infer` uses to blend its patches (the patch centre matters most);
+  * optional L2-SP anchor (--anchor): a penalty on the distance to the original weights, so that the student
+    does not forget the scrolls that are not in its few training renders.
 
 The teacher is computed exactly as `infer` does by default: patches of the checkpoint's crop_size (384 px for
 Argus-v3), each normalised on its own (robust MAD), stride half a patch (overlap 0.5), blended with a Hann
@@ -451,6 +453,10 @@ def main():
                     help="teacher at alpha only (default: mean of alpha and alpha + 90)")
     ap.add_argument("--min-local-strength", type=float, default=0.15)
     ap.add_argument("--dice", type=float, default=0.0, help="weight of an extra soft Dice term")
+    ap.add_argument("--anchor", type=float, default=0.0,
+                    help="L2-SP weight: adds anchor * sum((w - w_original)^2) to the loss, so the weights stay "
+                         "close to the original checkpoint and it does not forget the scrolls it does not see "
+                         "here (0 = off; try 0.1, range 0.01-1; the log prints the drift |w - w_original|)")
     ap.add_argument("--teacher-chunk", type=int, default=8,
                     help="teacher tiles per forward pass (lower it if the GPU runs out of memory)")
     ap.add_argument("--workers", type=int, default=6)
@@ -530,7 +536,7 @@ def main():
 
     print(f"[run] {a.optimizer} lr {a.lr:g}, {a.steps} steps x batch {a.batch} x accum {a.accum}, student {a.student_size}, teacher "
           f"{a.teacher_size} (tiles {a.student_size}, stride {a.teacher_stride}), raw {a.raw_size}, depth {depth}, "
-          f"device {device}", flush=True)
+          f"anchor {a.anchor:g}, p-exact90 {a.p_exact90:g}, device {device}", flush=True)
     history.setdefault("val_train", {})
 
     def run_validation(step):
@@ -559,6 +565,14 @@ def main():
 
     wmap = torch.from_numpy(hann2d(a.student_size) if a.student_weight == "hann"
                             else np.ones((a.student_size,) * 2, np.float32)).to(device)
+    # L2-SP anchor: the teacher holds the original weights, frozen; pair the parameters by name
+    tparams = dict(teacher.model.named_parameters())
+    anchor_pairs = [(p, tparams[n]) for n, p in student.model.named_parameters() if p.requires_grad and n in tparams]
+
+    def drift():
+        with torch.no_grad():
+            return math.sqrt(sum(float(((p.float() - q.float()) ** 2).sum()) for p, q in anchor_pairs))
+
     t0 = time.time(); step = step0; run_loss = 0.0; micro = 0
     opt.zero_grad(set_to_none=True)
     for teach, stud, deltas, valid in dl:
@@ -568,8 +582,10 @@ def main():
         with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
             pr = probs_hw(student, stud.to(device, non_blocking=True))
         loss = masked_loss(pr, tg.to(device), mask, a.dice) / a.accum
+        run_loss += float(loss.detach()) * a.accum; micro += 1     # logged: distillation loss only
+        if a.anchor > 0:
+            loss = loss + a.anchor * sum(((p.float() - q.float()) ** 2).sum() for p, q in anchor_pairs) / a.accum
         scaler.scale(loss).backward()
-        run_loss += float(loss.detach()) * a.accum; micro += 1
         if micro % a.accum:
             continue
         scaler.unscale_(opt)
@@ -579,7 +595,7 @@ def main():
         if step % a.log_every == 0:
             el = time.time() - t0; done = step - step0
             print(f"[train] step {step}/{a.steps} loss {run_loss / (a.log_every * a.accum):.4f} "
-                  f"lr {sched.get_last_lr()[0]:.2e} {el / done:.2f} s/step, "
+                  f"lr {sched.get_last_lr()[0]:.2e} drift {drift():.3f} {el / done:.2f} s/step, "
                   f"eta {(a.steps - step) * el / done / 3600:.1f} h", flush=True)
             history["train"].append([step, run_loss / (a.log_every * a.accum)])
             run_loss = 0.0

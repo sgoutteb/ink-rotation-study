@@ -63,6 +63,11 @@ Each `--source` is `PATH[,forward|reverse[,Z0]]`:
 | optimiser | SGD Nesterov, momentum 0.99, lr 10⁻⁴, cosine, 200 warm-up steps |
 | patch size | student = `infer` patch (384 px for Argus‑v3); teacher area 576 px, tiled with 384 px patches, stride 192 (raw crop 832 px) |
 | exact multiples of 90° | 25 % (`--p-exact90`; 0.5 in the Kaggle notebook) |
+| anchor (L2-SP) | off (`--anchor 0`; 0.1 in the Kaggle notebook) |
+
+**`--anchor W`** adds W · Σ(w − w_original)² to the loss. The weights then stay close to the original
+checkpoint, which limits forgetting on scrolls absent from the training renders. Each `[train]` line
+prints `drift`, the distance |w − w_original|: compare it between runs to tune W (0.01 to 1).
 | depth jitter | ±2 layers |
 
 A checkpoint is saved every 2000 steps (`ckpt_XXXXXX.pth`, plus `last.pth`), and `history.json` is
@@ -105,6 +110,9 @@ two sessions.
    - The notebook fetches the tested villa commit and uses it from source. villa declares Python 3.14,
      but its ink modules run on Kaggle's Python.
    - It downloads Argus‑v3, trains with `--max-hours 11.3`, and plots the per-angle error curves.
+   - To change the role of a render without re-uploading the dataset, set `ROLES` in the settings cell,
+     for example `ROLES = {"PHerc0846B": "train", "amplitude_5": "val"}` (roles: `train`, `val`, `both`,
+     `skip`). The notebook refuses any PHerc0841 render.
 6. **If it stopped at the time limit:** create a new version with the previous version's **output** added
    as input. The notebook finds `resume.pt` and continues.
 7. **Download** `argus_rot/last.pth` from the *Output* tab.
