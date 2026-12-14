@@ -296,9 +296,15 @@ The four steps above would run inside `infer`:
 This would also avoid writing the temporary rotated zarr. It is not implemented in villa yet;
 `fibre_aligned_infer.py` is the reference implementation.
 
-A model change is also possible: fine-tune the same architecture with arbitrary-angle rotation
-augmentation, plus a consistency loss towards the fibre-aligned prediction. The checkpoint would then be a
-drop-in replacement. This needs a GPU and labelled data and was not done here.
+A model change is also possible: fine-tune the same architecture so that it gives the fibre-aligned
+quality at any angle. The checkpoint would then be a drop-in replacement, with no rotation needed at
+inference. An experimental script is provided in [`scripts/train/`](scripts/train/README.md):
+- self-distillation from the fibre-aligned original model to a student that sees random angles;
+- no labels needed;
+- sized for a 12 GB GPU.
+
+It has been checked end to end on CPU (geometry, training steps, checkpoint accepted by `infer`) but not
+yet trained on a GPU, so no result is claimed for it yet.
 
 ## Limitations
 
@@ -375,6 +381,8 @@ python scripts/eval/plot_label_eval.py eval_out regions docs/label_eval \
 | `scripts/eval/prepare_labelled_regions.py` | downloads only the labelled parts of a public ink-label segment, bins to 9.36 µm, writes render-like crops with label and mask |
 | `scripts/eval/run_label_eval.py` | original / aligned / 45° inference per region and model, AUC, AP, F1 against the labels |
 | `scripts/eval/plot_label_eval.py` | label-evaluation figures |
+| `scripts/train/finetune_rotation.py` | *experimental*: rotation-consistency fine-tuning by self-distillation (see `scripts/train/README.md`) |
+| `scripts/train/pack_renders.py`, `scripts/train/kaggle_finetune.ipynb` | run the fine-tuning on a free Kaggle GPU |
 | `scripts/run_study.sh` | render + all angles + analysis for one model |
 | `scripts/rebuild_figures.sh` | rebuilds every README figure from existing outputs |
 | `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`), label evaluation (`label_eval/results.json` / `.md`) |

@@ -1,0 +1,144 @@
+# Rotation-consistency fine-tuning (experimental)
+
+`finetune_rotation.py` fine-tunes a villa flat ink checkpoint, for example Argus‑v3, so that it gives
+the fibre-aligned quality at any in-plane angle. The architecture, the checkpoint format and the
+inference pipeline stay the same; only the weights change.
+
+## Principle: self-distillation, no labels
+
+- **Teacher.** The original checkpoint, frozen. It sees each patch rotated so that the papyrus fibres
+  lie on the pixel axes, its best case. By default it sees the patch at α and α + 90°, and the two
+  predictions are averaged.
+- **Student.** A trainable copy of the same checkpoint. It sees the same patch at a random angle
+  θ ∈ [0, 360). 25 % of the time θ is an exact multiple of 90°, with no interpolation, as in `infer`.
+- **Target.** The teacher probability map, rotated by θ − α onto the student patch. The teacher's
+  border and the pixels outside the surface are ignored.
+- **Loss.** Masked BCE between the student logits and the soft target, with an optional soft Dice term.
+
+The student learns to reproduce, at any angle, what the original model gives with the fibres aligned.
+No ink labels are used, so any unlabelled surface render can serve as training data.
+
+## Requirements
+
+- the `vesuvius` package from [ScrollPrize/villa](https://github.com/ScrollPrize/villa), with PyTorch
+  CUDA;
+- a CUDA GPU (target: RTX 3060, 12 GB);
+- this repository, since the script imports `../fibre_aligned_infer.py` and `../rotation_study.py`;
+- surface renders (`vc_render_tifxyz` OME-zarr) of several segments, ideally from several scrolls.
+
+**Keep the evaluation data out of training.** The PHerc0841 label regions of `scripts/eval` must stay
+unseen. Also keep at least one render out for the angle sweep (`--val-source`).
+
+**Licence of the starting checkpoint.** Argus‑v3 and Reader‑v3 are MIT. Keep their copyright notices in
+any derived weights.
+
+## Run
+
+```bash
+python scripts/train/finetune_rotation.py --init argus-v3.pth --out runs/argus_rot \
+    --source "D:/renders/PHerc0306B_seg.zarr,forward" \
+    --source "D:/renders/PHerc0172_seg.zarr,reverse" \
+    --source "D:/renders/PHerc1667_seg.zarr,forward,6" \
+    --val-source "D:/renders/PHerc0846B_seg.zarr,forward,5"
+```
+
+Each `--source` is `PATH[,forward|reverse[,Z0]]`:
+- the direction is the one you would give to `infer --direction` for that segment;
+- `Z0` is the first layer of the 17-layer window (default: centred).
+
+**Defaults:**
+
+| setting | default |
+|---|---|
+| steps | 8000 |
+| batch | 4 |
+| optimiser | AdamW, lr 5·10⁻⁵, cosine, 200 warm-up steps |
+| patch size | student 256 px, teacher 448 px (raw crop 640 px) |
+| depth jitter | ±2 layers |
+
+A checkpoint is saved every 2000 steps (`ckpt_XXXXXX.pth`, plus `last.pth`), and `history.json` is
+written alongside.
+
+**Out of GPU memory?** Try, in this order:
+1. `--batch 2 --accum 2`;
+2. `--teacher-chunk 1`;
+3. `--batch 1 --accum 4`.
+
+**Data loading too slow?** Raise `--workers`. On Windows, keep the renders on a local SSD.
+
+**Interrupted runs.** Each save also writes `resume.pt` (weights, optimiser, scheduler, step, history).
+- `--resume OUT/resume.pt` continues the run where it stopped.
+- `--max-hours H` saves and stops cleanly after H hours.
+
+## Run on Kaggle (free GPU)
+
+Kaggle gives about 30 GPU hours per week, in sessions of 12 h at most. 8000 steps should fit in one or
+two sessions.
+
+1. **Pack the renders** on your computer. This writes one zip per render, keeping only the levels the
+   training reads, plus a `sources.json`:
+   ```bash
+   python scripts/train/pack_renders.py kaggle_renders \
+       "D:/renders/PHerc0306B_seg.zarr,forward,,train" \
+       "D:/renders/PHerc0172_seg.zarr,reverse,,train" \
+       "D:/renders/PHerc0846B_seg.zarr,forward,5,val"
+   ```
+   Each argument is `PATH,DIRECTION,Z0,ROLE`. The script refuses PHerc0841 renders, which are the
+   evaluation set.
+2. **Upload the folder** as a Kaggle dataset: *Datasets → New Dataset*, then drop the folder.
+3. **Import the notebook** [`kaggle_finetune.ipynb`](kaggle_finetune.ipynb): *Code → New Notebook →
+   File → Import Notebook*.
+4. **Set it up:**
+   - *Accelerator*: **GPU T4 x2** (one GPU is used);
+   - *Internet*: **on**;
+   - *Add Input*: your dataset.
+5. **Run it:** *Save Version → Save & Run All*. The run continues after you close the tab.
+   - The notebook fetches the tested villa commit and uses it from source. villa declares Python 3.14,
+     but its ink modules run on Kaggle's Python.
+   - It downloads Argus‑v3, trains with `--max-hours 11.3`, and plots the per-angle error curves.
+6. **If it stopped at the time limit:** create a new version with the previous version's **output** added
+   as input. The notebook finds `resume.pt` and continues.
+7. **Download** `argus_rot/last.pth` from the *Output* tab.
+
+### What the log shows
+
+```
+[val] step 0 (original model) {"0": {"mae": ...}, "15": {...}, "30": {...}, "45": {...}, ...}
+[train] step 50/8000 loss 0.49 lr ... 1.4 s/step, eta 3.1 h
+[val] step 1000 {...}
+```
+
+- **`[val]`** gives, for fixed held-out crops at fixed angles, the mean |student − fibre-aligned teacher|.
+- **Step 0** is the original model. Its error has a peak at the angles where the fibres are diagonal.
+- **Success** means the curve becomes flat and low at all angles, while the error at the aligned angle
+  does not rise.
+
+## Evaluate the new checkpoint
+
+The new `.pth` replaces the original in any command.
+
+1. **Angle sweep** on a held-out segment, as in the main README:
+   ```bash
+   bash scripts/run_study.sh $SEG $VOL runs/argus_rot/last.pth Argus-v3-rot work work/argus_rot
+   ```
+   Expected: Pearson against 0° close to the exact-rotation baseline at every angle, and no rise of the
+   mean probability at 45°.
+2. **Public labels** (PHerc0841, unseen):
+   ```bash
+   python scripts/eval/run_label_eval.py regions eval_rot \
+       --model Argus-v3=argus-v3.pth --model Argus-v3-rot=runs/argus_rot/last.pth
+   ```
+   Expected: AUC/AP at least equal to Argus‑v3, and the original, aligned and diagonal scores close to
+   each other.
+
+## Status
+
+- **Tested on CPU only, on tiny patches.** The test covered:
+  - the geometry (the rotation composition is consistent and 90° matches `np.rot90`);
+  - a 3-step training run;
+  - the written checkpoint, which has the same 508 keys as Argus‑v3 and is accepted by `infer`;
+  - the Kaggle workflow, simulated with Python 3.12 and villa used from source: pack, extract, stop with
+    `--max-hours`, `--resume`.
+- **Licence.** Argus‑v3 (ruiconte) and Reader‑v3 (Domenico Russo) are MIT. Derived weights must keep both
+  copyright notices.
+- **Not yet trained on a GPU:** no result is claimed here yet.
