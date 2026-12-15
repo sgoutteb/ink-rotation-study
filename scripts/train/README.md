@@ -182,7 +182,7 @@ The new `.pth` replaces the original in any command.
 - **Kaggle run with the current version (December 2026): the method works, but the result does not
   transfer yet.**
   - **Setup:** SGD with lr 10⁻⁴, 50 % exact multiples of 90°, batch 4, T4 GPU at 2.7 s/step. The 5
-    training renders come from PHerc0306B, 0175A, 0826, 0483B and one more; PHerc0846B is held out.
+    training renders come from PHerc0306B, 0175A, 0826 and 0483B (two renders); PHerc0846B is held out.
   - **Step 0 is consistent:** at the teacher's own orientation (`aligned`), student and teacher give
     the same mean probability (0.391 vs 0.396 on 846B, 0.223 vs 0.223 on the training renders).
   - **Results** (mean |student − fibre-aligned teacher|, fixed crops):

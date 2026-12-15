@@ -272,7 +272,7 @@ labels**:
   the scrolls absent from its few training renders. Without it, a first run lost quality on an unseen
   scroll.
 
-**Training.** 5 unlabelled renders (PHerc0306B, 0175A, 0483B, 0846B and one more), PHerc0826 held out for
+**Training.** 5 unlabelled renders (PHerc0306B, 0175A, two of 0483B, 0846B), PHerc0826 held out for
 validation. Free Kaggle T4 GPU, 2000 steps of batch 4 (about 1.5 h). SGD, lr 10⁻⁴, anchor 0.1.
 
 **On the held-out PHerc0826 render**, the error against the fibre-aligned teacher at the worst angle (60°,
