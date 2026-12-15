@@ -17,6 +17,13 @@ while fibres at 45° raise it in all 14. The AUC/AP/F1 gain against the labels i
 mainly a cleaner, more readable ink map. A drop-in tool, [`fibre_aligned_infer.py`](#practical-use-fibre_aligned_inferpy),
 does the whole thing in one command.
 
+**A fine-tuned checkpoint, Argus‑v3‑rot, removes the need to rotate** ([section 5](#5-a-rotation-consistent-checkpoint-argusv3rot)).
+It was trained without labels by self-distillation from the fibre-aligned Argus‑v3. On the same PHerc0841
+labels, used plainly in `infer`, it matches Argus‑v3 (pooled AUC 0.776 vs 0.779) with a slightly higher AP
+(0.602 vs 0.594) and a much cleaner background (mean p 0.275 vs 0.329). Its AP barely depends on the
+orientation of the fibres (0.597–0.602, against 0.586–0.594 for Argus‑v3).
+Weights: [huggingface.co/sgoutteb/argus-v3-rot](https://huggingface.co/sgoutteb/argus-v3-rot) (MIT).
+
 ![before / after, zoom](docs/before_after_zoom.png)
 *PHerc0846B, segment `seed_3170_3561_6594/auto_grown_20261118035738486`, forward. Left: inference in the
 original orientation. Middle: the same surface rotated by −22° (fibres on the pixel axes), then the
@@ -252,6 +259,63 @@ The models look sensitive to the orientation of the papyrus fibres relative to t
   angles the default preset actually uses.
 - **Training data.** Most training segments probably had fibres roughly aligned with the image axes.
 
+### 5. A rotation-consistent checkpoint: Argus‑v3‑rot
+
+Instead of rotating the input, the model itself can be taught to give its fibre-aligned output at any
+angle. [`scripts/train/`](scripts/train/README.md) fine-tunes Argus‑v3 by **self-distillation, without
+labels**:
+- **teacher:** the original Argus‑v3, frozen, run exactly like `infer` on the area rotated so that the
+  fibres lie on the pixel axes;
+- **student:** a copy that sees one `infer` patch of the same area at a random angle, and learns to
+  reproduce the teacher's map, rotated accordingly;
+- **anchor (L2‑SP):** a penalty keeps the weights close to Argus‑v3, so that the student does not forget
+  the scrolls absent from its few training renders. Without it, a first run lost quality on an unseen
+  scroll.
+
+**Training.** 5 unlabelled renders (PHerc0306B, 0175A, 0483B, 0846B and one more), PHerc0826 held out for
+validation. Free Kaggle T4 GPU, 2000 steps of batch 4 (about 1.5 h). SGD, lr 10⁻⁴, anchor 0.1.
+
+**On the held-out PHerc0826 render**, the error against the fibre-aligned teacher at the worst angle (60°,
+fibres diagonal) falls from 0.319 to 0.101, while the error at the aligned angle stays at the floor
+(0.012 → 0.019).
+
+**Against the PHerc0841 labels** (same protocol as section 4; PHerc0841 was never used for training):
+
+| model | orientation | AUC | AP | best F1 | mean p (background) |
+|---|---|---:|---:|---:|---:|
+| Argus‑v3 | original | **0.7789** | 0.5936 | 0.5627 | 0.329 |
+| **Argus‑v3‑rot** | original | 0.7764 | **0.6017** | **0.5652** | **0.275** |
+| Argus‑v3 | aligned | 0.7788 | 0.5892 | 0.5606 | 0.308 |
+| **Argus‑v3‑rot** | aligned | 0.7772 | **0.5965** | 0.5606 | **0.269** |
+| Argus‑v3 | diagonal | 0.7704 | 0.5861 | 0.5561 | 0.395 |
+| **Argus‑v3‑rot** | diagonal | **0.7726** | **0.6017** | **0.5623** | **0.288** |
+
+![fine-tuned checkpoint against the labels](docs/label_eval_rot/fig_rot_eval.png)
+
+![fine-tuned checkpoint, example region](docs/label_eval_rot/fig_rot_example.png)
+*Region `auto_grown_20260220144552896_r1`. Top: original orientation; bottom: fibres at about 45°. Right:
+difference to Argus‑v3 (blue = lower probability): the haze between the letters goes away.*
+
+**What it shows:**
+- **As a drop-in replacement** (original orientation, plain `infer`), AP improves in 6 of 7 regions
+  (+0.008 pooled), AUC is unchanged within noise (−0.0025 pooled, better in 3 of 7 regions), and the
+  background is 16 % lower.
+- **With the fibres diagonal**, AP improves in **7 of 7 regions** (+0.016 pooled, up to +0.052) and the
+  haze of Argus‑v3 disappears (background 0.288 vs 0.395).
+- **Rotating the input is no longer useful** with this checkpoint: the aligned orientation (AP 0.597) is not
+  better than the original one (0.602).
+- **The gain is small in absolute terms**, as for the fibre alignment in section 4: the coarse labels limit
+  the scores. The main benefit is a cleaner map that no longer depends on the fibre orientation.
+- The mean probability on ink is also lower (0.551 vs 0.619): the best F1 is the same, but its threshold
+  moves down a little.
+- **Checkpoint choice.** The step-4000 checkpoint of the same run only matches Argus‑v3 (AP 0.595);
+  step 2000 is the one evaluated above. Full tables:
+  [`results/label_eval_rot/results.md`](results/label_eval_rot/results.md).
+
+**Weights:** `argus-v3-rot.pth`, same format as Argus‑v3, usable directly in
+`python -m vesuvius.ink_detection.inference.infer`. Download: [huggingface.co/sgoutteb/argus-v3-rot](https://huggingface.co/sgoutteb/argus-v3-rot). MIT, derived from Argus‑v3
+(ruiconte) and Reader‑v3 (Domenico Russo); keep their copyright notices.
+
 ## Practical use: `fibre_aligned_infer.py`
 
 A drop-in replacement for villa's `infer`, with the same arguments and the same output:
@@ -303,19 +367,17 @@ inference. An experimental script is provided in [`scripts/train/`](scripts/trai
 - no labels needed;
 - sized for a 12 GB GPU.
 
-**First GPU result (work in progress).** A 2000-step run on a free Kaggle GPU (5 unlabelled renders)
-removes most of the haze on the training renders: at 45°, the error against the fibre-aligned
-prediction falls from 0.125 to 0.035, close to the 0.021 floor, with no washing out. On PHerc0846B,
-which was not in the training set, the same weights do worse than the original model. The method works,
-but this run does not transfer to an unseen scroll. Details and next steps are in
-[`scripts/train/README.md`](scripts/train/README.md#status). No improved checkpoint is released; use
-`fibre_aligned_infer.py` with the original model.
+A first fine-tuned checkpoint, Argus‑v3‑rot, is described in
+[section 5](#5-a-rotation-consistent-checkpoint-argusv3rot): with it, no rotation is needed. The training
+history, including the failed first runs, is in [`scripts/train/README.md`](scripts/train/README.md#status).
 
 ## Limitations
 
 - **Scope.**
   - The angle sweep covers one segment (PHerc0846B), two models and the forward direction only.
   - The label evaluation covers one scroll (PHerc0841, 7 regions), reverse direction.
+  - Argus‑v3‑rot comes from one training run on 5 renders; PHerc0846B is in its training set, so it is not
+    an independent test for that checkpoint.
 - **Ground truth.**
   - On PHerc0846B every angle is compared with 0°, and "better" at −22° is judged from contrast and by eye.
   - Against the PHerc0841 labels, the gain is a systematically darker background, with only a small
@@ -372,6 +434,17 @@ python scripts/eval/plot_label_eval.py eval_out regions docs/label_eval \
        --example auto_grown_20260220174252405_r1
 ```
 
+**Fine-tuned checkpoint.** Training: see [`scripts/train/README.md`](scripts/train/README.md) (Kaggle
+notebook settings: `ANCHOR = 0.1`, `ROLES = {"PHerc0846B": "train", "amplitude_5": "val"}`, checkpoint of
+step 2000). Evaluation against Argus‑v3 (the Argus‑v3 predictions of `eval_out` can be copied into the new
+folder to skip them):
+
+```bash
+python scripts/eval/run_label_eval.py regions eval_rot \
+       --model Argus-v3=argus-v3.pth --model Argus-rot-002000=argus-v3-rot.pth
+cd scripts/eval && python plot_rot_eval.py ../../eval_rot ../../regions ../../docs/label_eval_rot
+```
+
 ## Repository content
 
 | file | role |
@@ -386,11 +459,12 @@ python scripts/eval/plot_label_eval.py eval_out regions docs/label_eval \
 | `scripts/eval/prepare_labelled_regions.py` | downloads only the labelled parts of a public ink-label segment, bins to 9.36 µm, writes render-like crops with label and mask |
 | `scripts/eval/run_label_eval.py` | original / aligned / 45° inference per region and model, AUC, AP, F1 against the labels |
 | `scripts/eval/plot_label_eval.py` | label-evaluation figures |
-| `scripts/train/finetune_rotation.py` | *experimental*: rotation-consistency fine-tuning by self-distillation (see `scripts/train/README.md`) |
+| `scripts/eval/plot_rot_eval.py` | label-evaluation figures of the fine-tuned checkpoint against Argus‑v3 |
+| `scripts/train/finetune_rotation.py` | rotation-consistency fine-tuning by self-distillation, with L2‑SP anchor (see `scripts/train/README.md`) |
 | `scripts/train/pack_renders.py`, `scripts/train/kaggle_finetune.ipynb` | run the fine-tuning on a free Kaggle GPU |
 | `scripts/run_study.sh` | render + all angles + analysis for one model |
 | `scripts/rebuild_figures.sh` | rebuilds every README figure from existing outputs |
-| `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`), label evaluation (`label_eval/results.json` / `.md`) |
+| `results/` | metrics per angle (`metrics.csv` / `.json`), fibre-aligned comparison (`optimum.json`), fibre orientations (`fibres.json`), label evaluation (`label_eval/`, and `label_eval_rot/` for Argus‑v3‑rot) |
 | `docs/` | figures and before/after slider pages, served by GitHub Pages at <https://sgoutteb.github.io/ink-rotation-study/> (they also work offline: open `docs/index.html`) |
 
 ## Related

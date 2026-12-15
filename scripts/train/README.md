@@ -212,5 +212,20 @@ The new `.pth` replaces the original in any command.
     - add a penalty keeping the weights close to the original ones (L2-SP);
     - add more scrolls;
     - then test on the PHerc0841 labels.
-- **No improved checkpoint is released.** Until a run passes both checks above, use the original model
-  with `fibre_aligned_infer.py`.
+- **Run with the L2-SP anchor (December 2026): it transfers.**
+  - **Setup:** as above, plus `--anchor 0.1`. PHerc0846B is moved into the training set (unsupervised
+    adaptation), and the PHerc0826 render is held out for validation.
+  - **Held-out PHerc0826** (mean |student − fibre-aligned teacher|):
+
+    | angle | 0° | 45° | 60° (haze peak) | 75° | aligned (floor) |
+    |---|---|---|---|---|---|
+    | step 0 | 0.039 | 0.110 | 0.319 | 0.182 | 0.012 |
+    | step 2000 | 0.024 | 0.045 | 0.101 | 0.063 | 0.019 |
+    | step 4000 | 0.026 | 0.050 | 0.122 | 0.076 | 0.015 |
+
+  - **Training renders:** the 45° peak falls from 0.115 to 0.049–0.054, the aligned floor stays at
+    0.024–0.028. `drift` (|w − w_original|) settles at about 0.13 after 500 steps.
+  - **PHerc0841 labels** (never used): the step-2000 checkpoint matches Argus‑v3 in AUC, with a higher AP
+    and a cleaner background in every orientation; step 4000 only matches Argus‑v3. See section 5 of the
+    main README. The step-2000 checkpoint is released as Argus‑v3‑rot:
+    [huggingface.co/sgoutteb/argus-v3-rot](https://huggingface.co/sgoutteb/argus-v3-rot).
