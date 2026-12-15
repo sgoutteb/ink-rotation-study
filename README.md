@@ -17,7 +17,7 @@ while fibres at 45° raise it in all 14. The AUC/AP/F1 gain against the labels i
 mainly a cleaner, more readable ink map. A drop-in tool, [`fibre_aligned_infer.py`](#practical-use-fibre_aligned_inferpy),
 does the whole thing in one command.
 
-**A fine-tuned checkpoint, Argus‑v3‑rot, removes the need to rotate** ([section 5](#5-a-rotation-consistent-checkpoint-argusv3rot)).
+**A fine-tuned checkpoint, Argus‑v3‑rot, is a no-rotation alternative** ([section 5](#5-a-rotation-consistent-checkpoint-argusv3rot)).
 It was trained without labels by self-distillation from the fibre-aligned Argus‑v3. On the same PHerc0841
 labels, used plainly in `infer`, it matches Argus‑v3 (pooled AUC 0.776 vs 0.779) with a slightly higher AP
 (0.602 vs 0.594) and a much cleaner background (mean p 0.275 vs 0.329). Its AP barely depends on the
@@ -308,6 +308,25 @@ difference to Argus‑v3 (blue = lower probability): the haze between the letter
   the scores. The main benefit is a cleaner map that no longer depends on the fibre orientation.
 - The mean probability on ink is also lower (0.551 vs 0.619): the best F1 is the same, but its threshold
   moves down a little.
+- **On PHerc0846B the fibre-aligned Argus‑v3 stays the most readable.** The fine-tuned checkpoint
+  removes the haze (median p at 30°: 0.235 vs 0.373 for Argus‑v3), but its strokes are also fainter: the
+  spread between ink and background (p90 − p50 of the whole surface) is 0.435 at 0°, against 0.522 for
+  Argus‑v3 at 0° and 0.576 for Argus‑v3 with the fibres aligned. It is not fully angle-independent either
+  (0.357 at 30°). So, for reading a segment whose fibres have one clear tilt, `fibre_aligned_infer.py`
+  with Argus‑v3 is still the better choice; Argus‑v3‑rot is useful as a plain drop-in with a cleaner
+  background, and where the fibre orientation varies within the segment.
+
+  ![PHerc0846B, Argus-v3 vs Argus-v3-rot](docs/label_eval_rot/fig_846B_rot.png)
+  *PHerc0846B (in the training set of Argus‑v3‑rot), predictions rotated back to the original frame.
+  Top: Argus‑v3 at 0°, at +30° and fibre-aligned. Bottom: Argus‑v3‑rot at 0° and +30°.*
+- **On two PHerc0175A patches with wavy fibres** (fibres globally horizontal/vertical; on c30740 the local deviation is
+  11° median, 28° at the 90th percentile), the two maps are almost identical: same structures, a slightly
+  lower background (mean p 0.224 vs 0.257 and 0.232 vs 0.258). These patches are limited by the surface
+  oscillating in depth (about 7 voxels), which no in-plane model change can fix. PHerc0175A has a training
+  render of Argus‑v3‑rot (another area of the scroll).
+
+  ![PHerc0175A hx_l2610_c30740](docs/label_eval_rot/fig_175A_c30740_rot.png)
+  ![PHerc0175A hx_l2610_c79170](docs/label_eval_rot/fig_175A_c79170_rot.png)
 - **Checkpoint choice.** The step-4000 checkpoint of the same run only matches Argus‑v3 (AP 0.595);
   step 2000 is the one evaluated above. Full tables:
   [`results/label_eval_rot/results.md`](results/label_eval_rot/results.md).
